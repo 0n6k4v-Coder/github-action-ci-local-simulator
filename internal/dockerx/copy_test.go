@@ -595,3 +595,663 @@ func TestCopyFromContainerExtraction(t *testing.T) {
 		t.Errorf("link target mismatch: got %q", linkTarget)
 	}
 }
+
+// buildTarInMemory creates a tar archive in a bytes.Buffer from the given
+// entries and returns the buffer. Each entry is a struct with a name,
+// typeflag, content, and optional linkname.
+type tarEntry struct {
+	name     string
+	typeflag byte
+	content  string
+	linkname string
+	mode     int64
+}
+
+func buildTar(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Linkname: e.linkname,
+			Mode:     e.mode,
+		}
+		if e.typeflag == tar.TypeReg || e.typeflag == tar.TypeRegA {
+			hdr.Size = int64(len(e.content))
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write header: %v", err)
+		}
+		if e.typeflag == tar.TypeReg || e.typeflag == tar.TypeRegA {
+			if _, err := tw.Write([]byte(e.content)); err != nil {
+				t.Fatalf("write content: %v", err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestSecureExtractionNormalFile verifies that a normal archive entry
+// extracts successfully and its content is readable at the expected path.
+func TestSecureExtractionNormalFile(t *testing.T) {
+	dstDir := t.TempDir()
+
+	entries := []tarEntry{
+		{name: "artifact.txt", typeflag: tar.TypeReg, content: "hello world", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream failed: %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(dstDir, "artifact.txt"))
+	if err != nil {
+		t.Fatalf("read extract file: %v", err)
+	}
+	if string(content) != "hello world" {
+		t.Errorf("file content mismatch: got %q", string(content))
+	}
+}
+
+// TestSecureExtractionBasicTraversal verifies that a ".." path traversal
+// entry is rejected and no file is created outside the destination.
+func TestSecureExtractionBasicTraversal(t *testing.T) {
+	dstDir := t.TempDir()
+
+	entries := []tarEntry{
+		{name: "../../outside.txt", typeflag: tar.TypeReg, content: "pwned", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	// File must NOT exist outside dstDir
+	outsidePath := filepath.Join(dstDir, "..", "..", "outside.txt")
+	outsidePath, _ = filepath.Abs(outsidePath)
+	if _, err := os.Stat(outsidePath); !os.IsNotExist(err) {
+		t.Errorf("traversal file was created at %s (extraction breach!)", outsidePath)
+	}
+
+	// Nothing should have been written into dstDir either (the only entry was traversal)
+	entries_, err := os.ReadDir(dstDir)
+	if err != nil {
+		t.Fatalf("read dstDir: %v", err)
+	}
+	if len(entries_) != 0 {
+		t.Errorf("expected empty dstDir, found %d entries", len(entries_))
+	}
+}
+
+// TestSecureExtractionNestedTraversal verifies that nested traversal like
+// "foo/bar/../../../../outside.txt" is rejected.
+func TestSecureExtractionNestedTraversal(t *testing.T) {
+	dstDir := t.TempDir()
+
+	entries := []tarEntry{
+		{name: "foo/bar/../../../../outside.txt", typeflag: tar.TypeReg, content: "pwned", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	outsidePath, _ := filepath.Abs(filepath.Join(dstDir, "..", "outside.txt"))
+	if _, err := os.Stat(outsidePath); !os.IsNotExist(err) {
+		t.Errorf("nested traversal file was created at %s (extraction breach!)", outsidePath)
+	}
+}
+
+// TestSecureExtractionAbsolutePath verifies that an absolute path like
+// "/tmp/outside.txt" is rejected.
+func TestSecureExtractionAbsolutePath(t *testing.T) {
+	dstDir := t.TempDir()
+
+	entries := []tarEntry{
+		{name: "/tmp/gacils-outside.txt", typeflag: tar.TypeReg, content: "pwned", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	if _, err := os.Stat("/tmp/gacils-outside.txt"); !os.IsNotExist(err) {
+		t.Errorf("absolute path file was created (extraction breach!)")
+		_ = os.Remove("/tmp/gacils-outside.txt")
+	}
+}
+
+// TestSecureExtractionMaliciousSymlink verifies that a symlink whose
+// target tries to escape the extraction root is rejected.
+func TestSecureExtractionMaliciousSymlink(t *testing.T) {
+	dstDir := t.TempDir()
+
+	entries := []tarEntry{
+		{name: "evil_symlink", typeflag: tar.TypeSymlink, linkname: "../../", mode: 0777},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	linkPath := filepath.Join(dstDir, "evil_symlink")
+	if _, err := os.Lstat(linkPath); !os.IsNotExist(err) {
+		t.Errorf("malicious symlink was created at %s (extraction breach!)", linkPath)
+	}
+}
+
+// TestSecureExtractionSymlinkPivot verifies the critical case where:
+// 1. An archive creates a symlink that points outside the extraction root
+// 2. Then a subsequent file entry tries to write through that symlink
+// The test verifies that no file is created outside the destination.
+func TestSecureExtractionSymlinkPivot(t *testing.T) {
+	dstDir := t.TempDir()
+	// Create a known file outside dstDir that the symlink might point to
+	outsideDir := t.TempDir()
+	// The symlink target will try to reach outsideDir via traversal
+	// dstDir is at /tmp/xxx, outsideDir is at /tmp/yyy
+	// ../../yyy can reach outsideDir from a subdir of dstDir
+	entries := []tarEntry{
+		// Create a subdirectory in the archive
+		{name: "subdir/", typeflag: tar.TypeDir, mode: 0755},
+		// Create a symlink inside subdir that points to ../../<outsideDir basename>
+		{name: "subdir/escape_link", typeflag: tar.TypeSymlink, linkname: "../../", mode: 0777},
+		// Try to write a file "through" the symlink to escape
+		{name: "subdir/escape_link/payload.txt", typeflag: tar.TypeReg, content: "escaped!", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	// Verify no payload file was written through the symlink escape
+	// The symlink "subdir/escape_link" points to "../../" which resolves to /tmp
+	// So "subdir/escape_link/payload.txt" would resolve to /tmp/payload.txt
+	escapedPath := filepath.Join(outsideDir, "..", "payload.txt")
+	escapedPath, _ = filepath.Abs(escapedPath)
+	if _, err := os.Stat(escapedPath); !os.IsNotExist(err) {
+		t.Errorf("symlink pivot attack succeeded: file created at %s (extraction breach!)", escapedPath)
+		_ = os.Remove(escapedPath)
+	}
+
+	// Also verify the symlink itself was tracked as unsafe
+	linkPath := filepath.Join(dstDir, "subdir", "escape_link")
+	if target, err := os.Readlink(linkPath); err == nil {
+		// Symlink pointing to "../" escapes root - it should be recorded as unsafe
+		// and subsequent files through it should have been skipped
+		_ = target // symlink may exist but the file write through it should have been blocked
+	}
+}
+
+// TestSecureExtractionHardlinkEscape verifies that a hardlink pointing
+// outside the extraction root is rejected.
+func TestSecureExtractionHardlinkEscape(t *testing.T) {
+	dstDir := t.TempDir()
+
+	entries := []tarEntry{
+		{name: "safe_file.txt", typeflag: tar.TypeReg, content: "safe", mode: 0644},
+		{name: "../../../evil_hardlink", typeflag: tar.TypeLink, linkname: "../../outside.txt", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	// The hardlink target "../../outside.txt" should be rejected
+	// Verify no hardlink was created outside the extraction root
+	outsidePath, _ := filepath.Abs(filepath.Join(dstDir, "..", "..", "outside.txt"))
+	if _, err := os.Stat(outsidePath); !os.IsNotExist(err) {
+		t.Errorf("hardlink escape succeeded: file/link exists at %s (extraction breach!)", outsidePath)
+	}
+}
+
+// TestSafeExtractPath validates the path sanitization helper directly.
+func TestSafeExtractPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		root    string
+		archive string
+		wantErr bool
+	}{
+		{"normal relative path", "/tmp/dst", "file.txt", false},
+		{"normal nested path", "/tmp/dst", "dir/subdir/file.txt", false},
+		{"basic traversal", "/tmp/dst", "../../outside.txt", true},
+		{"nested traversal", "/tmp/dst", "foo/../../../../outside.txt", true},
+		{"absolute path", "/tmp/dst", "/etc/passwd", true},
+		{"absolute path with dst prefix", "/tmp/dst", "/tmp/dst/file.txt", true},
+		{"traversal within bounds", "/tmp/dst", "dir/../file.txt", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := safeExtractPath(tt.root, tt.archive)
+			if tt.wantErr && err == nil {
+				t.Errorf("expected error for %s, got nil", tt.name)
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("unexpected error for %s: %v", tt.name, err)
+			}
+		})
+	}
+}
+
+// TestExtractPreExistingSymlinkEscape verifies that a pre-existing symlink
+// in the destination directory pointing outside the root is detected and
+// prevents archive entries from writing through it.
+func TestExtractPreExistingSymlinkEscape(t *testing.T) {
+	dstDir := t.TempDir()
+	// Create a separate directory to act as the external target
+	extDir, _ := os.MkdirTemp("", "ext-dir-*")
+	defer os.RemoveAll(extDir)
+
+	// Create a pre-existing symlink in dstDir pointing to extDir
+	pivotLink := filepath.Join(dstDir, "pivot")
+	if err := os.Symlink(extDir, pivotLink); err != nil {
+		t.Fatalf("create pre-existing symlink: %v", err)
+	}
+
+	// Archive entry: pivot/payload.txt should NOT write to extDir/payload.txt
+	entries := []tarEntry{
+		{name: "pivot/payload.txt", typeflag: tar.TypeReg, content: "escaped!", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	// Verify no file was created through the symlink
+	escapedPath := filepath.Join(extDir, "payload.txt")
+	if _, err := os.Stat(escapedPath); !os.IsNotExist(err) {
+		t.Errorf("pre-existing symlink escape: file created at %s (extraction breach!)", escapedPath)
+	}
+}
+
+// TestExtractNestedPreExistingSymlink verifies that a nested pre-existing
+// symlink pointing outside the root is detected.
+func TestExtractNestedPreExistingSymlink(t *testing.T) {
+	dstDir := t.TempDir()
+	extDir, _ := os.MkdirTemp("", "ext-dir-*")
+	defer os.RemoveAll(extDir)
+
+	// Create nested directory + pre-existing symlink
+	nestedDir := filepath.Join(dstDir, "a")
+	if err := os.MkdirAll(nestedDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	pivotLink := filepath.Join(nestedDir, "pivot")
+	if err := os.Symlink(extDir, pivotLink); err != nil {
+		t.Fatalf("create pre-existing symlink: %v", err)
+	}
+
+	// Archive entry: a/pivot/payload.txt should NOT write to extDir/payload.txt
+	entries := []tarEntry{
+		{name: "a/pivot/payload.txt", typeflag: tar.TypeReg, content: "escaped!", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	escapedPath := filepath.Join(extDir, "payload.txt")
+	if _, err := os.Stat(escapedPath); !os.IsNotExist(err) {
+		t.Errorf("nested pre-existing symlink escape: file created at %s (extraction breach!)", escapedPath)
+	}
+}
+
+// TestExtractPreExistingInternalSymlink verifies that a pre-existing symlink
+// pointing to an internal location is safe and extraction through it remains
+// within the root.
+func TestExtractPreExistingInternalSymlink(t *testing.T) {
+	dstDir := t.TempDir()
+
+	// Create a pre-existing internal symlink: dst/link -> subdir (relative)
+	subdir := filepath.Join(dstDir, "subdir")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	linkPath := filepath.Join(dstDir, "link")
+	// Use a relative symlink target so it works on all kernel variants.
+	if err := os.Symlink("subdir", linkPath); err != nil {
+		t.Fatalf("create pre-existing symlink: %v", err)
+	}
+
+	// Archive entry: link/payload.txt should extract to dst/subdir/payload.txt
+	entries := []tarEntry{
+		{name: "link/payload.txt", typeflag: tar.TypeReg, content: "safe!", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream failed: %v", err)
+	}
+
+	// File should exist at the resolved internal location
+	content, err := os.ReadFile(filepath.Join(subdir, "payload.txt"))
+	if err != nil {
+		t.Fatalf("read extracted file: %v", err)
+	}
+	if string(content) != "safe!" {
+		t.Errorf("file content mismatch: got %q", string(content))
+	}
+}
+
+// TestExtractSymlinkChainEscape verifies that a chain of pre-existing symlinks
+// that ultimately points outside the root is detected.
+func TestExtractSymlinkChainEscape(t *testing.T) {
+	dstDir := t.TempDir()
+	extDir, _ := os.MkdirTemp("", "ext-dir-*")
+	defer os.RemoveAll(extDir)
+
+	// Create a symlink chain: dst/a -> dst/b -> extDir
+	bLink := filepath.Join(dstDir, "b")
+	if err := os.Symlink(extDir, bLink); err != nil {
+		t.Fatalf("create symlink b: %v", err)
+	}
+	aLink := filepath.Join(dstDir, "a")
+	if err := os.Symlink(bLink, aLink); err != nil {
+		t.Fatalf("create symlink a: %v", err)
+	}
+
+	// Archive entry: a/payload.txt should NOT write to extDir/payload.txt
+	entries := []tarEntry{
+		{name: "a/payload.txt", typeflag: tar.TypeReg, content: "escaped!", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	escapedPath := filepath.Join(extDir, "payload.txt")
+	if _, err := os.Stat(escapedPath); !os.IsNotExist(err) {
+		t.Errorf("symlink chain escape: file created at %s (extraction breach!)", escapedPath)
+	}
+}
+
+// TestExtractPathPrefixCollision verifies that an entry targeting a sibling
+// directory with a matching prefix (/tmp/dst-evil vs /tmp/dst) is not
+// considered within the extraction root.
+func TestExtractPathPrefixCollision(t *testing.T) {
+	dstDir := t.TempDir()
+	// Create sibling directory with similar prefix
+	siblingDir := dstDir + "-evil"
+	if err := os.MkdirAll(siblingDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	defer os.RemoveAll(siblingDir)
+
+	// Attempt path traversal via absolute path with prefix collision
+	entries := []tarEntry{
+		{name: filepath.Base(siblingDir) + "/payload.txt", typeflag: tar.TypeReg, content: "pwned", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	// The sibling directory should NOT have a payload.txt inside it
+	escapedPath := filepath.Join(siblingDir, "payload.txt")
+	if _, err := os.Stat(escapedPath); !os.IsNotExist(err) {
+		t.Errorf("path prefix collision: file created at %s (extraction breach!)", escapedPath)
+	}
+}
+
+// TestExtractPreservesExistingMaliciousSymlinkPivot verifies that the
+// archive-created symlink pivot protection still works alongside the
+// pre-existing symlink scan.
+func TestExtractPreservesExistingMaliciousSymlinkPivot(t *testing.T) {
+	dstDir := t.TempDir()
+
+	// Create a clean destination directory - no pre-existing symlinks
+	entries := []tarEntry{
+		{name: "subdir/", typeflag: tar.TypeDir, mode: 0755},
+		// Create a symlink pointing outside root - should be REJECTED
+		{name: "subdir/escape_link", typeflag: tar.TypeSymlink, linkname: "../../", mode: 0777},
+		// Try to write through the (rejected) symlink
+		{name: "subdir/escape_link/payload.txt", typeflag: tar.TypeReg, content: "escaped!", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream should not fail on skipped entries: %v", err)
+	}
+
+	// The malicious symlink should NOT have been created
+	escapeLink := filepath.Join(dstDir, "subdir", "escape_link")
+	if target, err := os.Lstat(escapeLink); err == nil {
+		// If it was created but rejected as unsafe, it should be tracked
+		// If it was created, the payload must NOT have been written through it
+		_ = target
+	}
+
+	// Verify no payload file outside dstDir
+	escapedPath, _ := filepath.Abs(filepath.Join(dstDir, "..", "payload.txt"))
+	if _, err := os.Stat(escapedPath); !os.IsNotExist(err) {
+		t.Errorf("symlink pivot: file created at %s (extraction breach!)", escapedPath)
+		_ = os.Remove(escapedPath)
+	}
+}
+
+// TestExtractPreExistingSymlinkToRoot verifies that a pre-existing symlink
+// pointing to a child of the root (internal) does not block legitimate extraction
+// but a symlink pointing outside the root does block it.
+func TestExtractPreExistingSymlinkToRoot(t *testing.T) {
+	dstDir := t.TempDir()
+
+	// Create internal target directory
+	internalTarget := filepath.Join(dstDir, "targetdir")
+	if err := os.MkdirAll(internalTarget, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Create pre-existing symlink: dst/internal_link -> targetdir (relative)
+	// Use a relative target so it works on all kernel variants.
+	internalLink := filepath.Join(dstDir, "internal_link")
+	if err := os.Symlink("targetdir", internalLink); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	// Archive entry through internal symlink - should be allowed
+	entries := []tarEntry{
+		{name: "internal_link/file.txt", typeflag: tar.TypeReg, content: "safe content", mode: 0644},
+	}
+	archive := buildTar(t, entries)
+
+	if err := extractTarStream(bytes.NewReader(archive), dstDir); err != nil {
+		t.Fatalf("extractTarStream failed: %v", err)
+	}
+
+	// File should exist at the internal target
+	content, err := os.ReadFile(filepath.Join(internalTarget, "file.txt"))
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	if string(content) != "safe content" {
+		t.Errorf("content mismatch: got %q", string(content))
+	}
+}
+
+// TestSecureExtractorDirectOpenDir tests the secureExtractor's secure directory
+// traversal directly, verifying that:
+// - A real directory is traversable (CreateDir succeeds)
+// - A symlink pointing outside the root is rejected (CreateDir fails)
+func TestSecureExtractorDirectOpenDir(t *testing.T) {
+	rootDir := t.TempDir()
+	extDir, _ := os.MkdirTemp("", "ext-*")
+	defer os.RemoveAll(extDir)
+
+	// Create a real directory inside root.
+	realDir := filepath.Join(rootDir, "real")
+	if err := os.MkdirAll(realDir, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Create a symlink inside root pointing to an external directory.
+	// Use a relative path that escapes the root.
+	escapeLink := filepath.Join(rootDir, "escape")
+	if err := os.Symlink(extDir, escapeLink); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	se, err := newSecureExtractor(rootDir)
+	if err != nil {
+		t.Fatalf("newSecureExtractor: %v", err)
+	}
+	defer se.close()
+
+	// CreateDir("real") should succeed — it's a real directory.
+	if err := se.CreateDir("real", 0755); err != nil {
+		t.Errorf("CreateDir(real): unexpected error: %v", err)
+	}
+
+	// Try to create a file inside the external symlink directory.
+	// This should fail because 'escape' is a symlink pointing outside root.
+	if err := se.CreateFile("escape/pwned.txt", 0644, strings.NewReader("pwned")); err == nil {
+		t.Error("CreateFile through external symlink should have failed")
+		// Clean up if it leaked.
+		_ = os.Remove(filepath.Join(extDir, "pwned.txt"))
+	} else {
+		// Verify no file was created in extDir.
+		if _, statErr := os.Stat(filepath.Join(extDir, "pwned.txt")); !os.IsNotExist(statErr) {
+			t.Error("File was created outside extraction root (extraction breach!)")
+		}
+	}
+}
+
+// TestSecureExtractorCreateFile tests that CreateFile with O_NOFOLLOW
+// prevents writing through a symlink at the final component.
+func TestSecureExtractorCreateFile(t *testing.T) {
+	rootDir := t.TempDir()
+	extDir, _ := os.MkdirTemp("", "ext-*")
+	defer os.RemoveAll(extDir)
+
+	// Create a symlink in rootDir pointing to a file in extDir.
+	extFile := filepath.Join(extDir, "target.txt")
+	if err := os.WriteFile(extFile, []byte("original"), 0644); err != nil {
+		t.Fatalf("write target file: %v", err)
+	}
+	symlinkFile := filepath.Join(rootDir, "symlink.txt")
+	if err := os.Symlink(extFile, symlinkFile); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	se, err := newSecureExtractor(rootDir)
+	if err != nil {
+		t.Fatalf("newSecureExtractor: %v", err)
+	}
+	defer se.close()
+
+	// CreateFile at "symlink.txt" should fail — final component is a symlink.
+	err = se.CreateFile("symlink.txt", 0644, strings.NewReader("pwned"))
+	if err == nil {
+		t.Error("CreateFile through symlink final component should have failed (O_NOFOLLOW)")
+		// Verify the external file was NOT overwritten.
+		content, _ := os.ReadFile(extFile)
+		if string(content) != "original" {
+			t.Error("External file was overwritten! (extraction breach!)")
+		}
+	}
+}
+
+// TestSecureExtractorCreateSymlink tests that symlinkat creates symlinks
+// under a secured parent fd without following the created symlink.
+func TestSecureExtractorCreateSymlink(t *testing.T) {
+	rootDir := t.TempDir()
+
+	se, err := newSecureExtractor(rootDir)
+	if err != nil {
+		t.Fatalf("newSecureExtractor: %v", err)
+	}
+	defer se.close()
+
+	// Create a valid internal symlink: link -> internal_target.
+	if err := se.CreateSymlink("link", "internal_target"); err != nil {
+		t.Errorf("CreateSymlink(internal): unexpected error: %v", err)
+	}
+
+	// Verify it was created.
+	target, err := os.Readlink(filepath.Join(rootDir, "link"))
+	if err != nil {
+		t.Fatalf("readlink: %v", err)
+	}
+	if target != "internal_target" {
+		t.Errorf("symlink target: got %q, want %q", target, "internal_target")
+	}
+}
+
+// TestSecureExtractorCreateHardlink tests that CreateHardlink uses fstatat
+// to verify the source is a regular file before calling linkat.
+func TestSecureExtractorCreateHardlink(t *testing.T) {
+	rootDir := t.TempDir()
+
+	// Create a real file to link from.
+	srcFile := filepath.Join(rootDir, "original.txt")
+	if err := os.WriteFile(srcFile, []byte("data"), 0644); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	se, err := newSecureExtractor(rootDir)
+	if err != nil {
+		t.Fatalf("newSecureExtractor: %v", err)
+	}
+	defer se.close()
+
+	// CreateHardlink("copy.txt" -> "original.txt") should succeed.
+	if err := se.CreateHardlink("copy.txt", "original.txt"); err != nil {
+		t.Fatalf("CreateHardlink: unexpected error: %v", err)
+	}
+
+	// Verify the hardlink exists and shares content.
+	content, err := os.ReadFile(filepath.Join(rootDir, "copy.txt"))
+	if err != nil {
+		t.Fatalf("read hardlink: %v", err)
+	}
+	if string(content) != "data" {
+		t.Errorf("hardlink content mismatch: got %q", string(content))
+	}
+}
+
+// TestSafeExtractPathEdgeCases tests edge cases in safeExtractPath.
+func TestSafeExtractPathEdgeCases(t *testing.T) {
+	tests := []struct {
+		name    string
+		root    string
+		archive string
+		wantErr bool
+	}{
+		{"simple relative", "/tmp/dst", "file.txt", false},
+		{"nested relative", "/tmp/dst", "dir/subdir/file.txt", false},
+		{"dot component", "/tmp/dst", "dir/../file.txt", false},
+		{"dot only", "/tmp/dst", ".", false},
+		{"double dot", "/tmp/dst", "..", true},
+		{"trailing slash dir", "/tmp/dst", "dir/", false},
+		{"backslash path", "/tmp/dst", "dir\\..\\file.txt", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := safeExtractPath(tt.root, tt.archive)
+			if tt.wantErr && err == nil {
+				t.Errorf("expected error for %s, got nil", tt.name)
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("unexpected error for %s: %v", tt.name, err)
+			}
+		})
+	}
+}

@@ -93,6 +93,33 @@ func CopyToContainer(ctx context.Context, cli *client.Client, containerID, dstPa
 	return nil
 }
 
+// safeExtractPath validates that joining name within root produces a path
+// that stays inside root. It returns the cleaned absolute target path or an
+// error if the entry would escape the extraction root via path traversal
+// (e.g., "../", absolute paths like "/etc/passwd").
+func safeExtractPath(root, name string) (string, error) {
+	// Reject null bytes — they can cause C-string truncation in syscalls.
+	if strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("null byte in archive entry name not allowed: %s", name)
+	}
+	// Reject absolute paths in archive entries - they are suspicious and
+	// filepath.Join behavior differs across platforms.
+	if filepath.IsAbs(name) {
+		return "", fmt.Errorf("absolute path in archive entry not allowed: %s", name)
+	}
+	root = filepath.Clean(root)
+	target := filepath.Join(root, name)
+	target = filepath.Clean(target)
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", fmt.Errorf("resolve relative path: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path traversal detected: %s escapes destination root %s", name, root)
+	}
+	return target, nil
+}
+
 // CopyFromContainer copies files from container to host using tar stream.
 func CopyFromContainer(ctx context.Context, cli *client.Client, containerID, srcPath, dstHostPath string) error {
 	if containerID == "" {
@@ -112,13 +139,55 @@ func CopyFromContainer(ctx context.Context, cli *client.Client, containerID, src
 	}
 	defer reader.Close()
 
-	// Create destination directory if it doesn't exist
+	// Resolve destination to an absolute path so that
+	// safeExtractPath comparisons are reliable.
+	if dstHostPath, err = filepath.Abs(dstHostPath); err != nil {
+		return fmt.Errorf("resolve destination path: %w", err)
+	}
+
+	// Extract tar content to host destination
+	// Security: all archive entries are validated to ensure they cannot
+	// escape dstHostPath via path traversal, absolute paths, or symlink
+	// redirection.
+	return extractTarStream(reader, dstHostPath)
+}
+
+// extractTarStream reads a tar archive from reader and extracts its
+// contents to dstHostPath.
+//
+// Security architecture:
+//
+//	tar.Header
+//	    ↓
+//	safeExtractPath()          — cheap lexical input validation
+//	    ↓
+//	secureExtractor            — actual security boundary
+//	    ↓
+//	openat2(RESOLVE_BENEATH)   — kernel-enforced path restriction (Linux 5.6+)
+//	or openat(O_NOFOLLOW)      — fd-based traversal fallback
+//	    ↓
+//	filesystem operation       — targeting a secured fd, not a path string
+//
+// This eliminates the TOCTOU window that existed between filepath.EvalSymlinks
+// and the subsequent path-based write in the previous implementation.
+func extractTarStream(reader io.Reader, dstHostPath string) error {
+	// Create destination directory if it doesn't exist.
+	// This single os.MkdirAll is safe: it targets an already-validated absolute
+	// path provided by the caller, not an archive-controlled path.
 	if err := os.MkdirAll(dstHostPath, 0755); err != nil {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
 
-	// Extract tar content to host destination
+	// Open the extraction root as a file descriptor. All subsequent operations
+	// are performed relative to this descriptor via the secureExtractor.
+	se, err := newSecureExtractor(dstHostPath)
+	if err != nil {
+		return fmt.Errorf("open extraction root: %w", err)
+	}
+	defer se.close()
+
 	tr := tar.NewReader(reader)
+
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -128,36 +197,87 @@ func CopyFromContainer(ctx context.Context, cli *client.Client, containerID, src
 			return fmt.Errorf("read tar entry: %w", err)
 		}
 
-		// Determine target path
-		targetPath := filepath.Join(dstHostPath, header.Name)
-
-		// Ensure parent directory exists
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			return fmt.Errorf("create parent directory for %s: %w", targetPath, err)
+		// Layer 1 — lexical input validation.
+		// safeExtractPath rejects absolute paths and obvious path traversal
+		// (../). This is cheap defence-in-depth; the secureExtractor below
+		// provides the actual filesystem-level security boundary.
+		_, err = safeExtractPath(dstHostPath, header.Name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: skipping unsafe tar entry %q: %v\n", header.Name, err)
+			if _, err := io.Copy(io.Discard, tr); err != nil {
+				return fmt.Errorf("skip unsafe entry content: %w", err)
+			}
+			continue
 		}
+		// Compute the relative path within the extraction root.
+		relPath := filepath.Clean(header.Name)
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, os.FileMode(header.Mode)); err != nil {
-				return fmt.Errorf("create directory %s: %w", targetPath, err)
+			// Layer 2 — descriptor-based directory creation.
+			// Each component of relPath is opened with O_NOFOLLOW.
+			if err := se.CreateDir(relPath, os.FileMode(header.Mode)); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping directory %q: %v\n", header.Name, err)
+				if _, err := io.Copy(io.Discard, tr); err != nil {
+					return fmt.Errorf("skip unsafe entry content: %w", err)
+				}
 			}
+
 		case tar.TypeReg, tar.TypeRegA:
-			file, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode))
-			if err != nil {
-				return fmt.Errorf("create file %s: %w", targetPath, err)
+			// Layer 2 — descriptor-based file creation with O_NOFOLLOW.
+			if err := se.CreateFile(relPath, os.FileMode(header.Mode), tr); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping file %q: %v\n", header.Name, err)
+				if _, err := io.Copy(io.Discard, tr); err != nil {
+					return fmt.Errorf("skip unsafe entry content: %w", err)
+				}
 			}
-			if _, err := io.Copy(file, tr); err != nil {
-				file.Close()
-				return fmt.Errorf("write file %s: %w", targetPath, err)
-			}
-			file.Close()
+
 		case tar.TypeSymlink:
-			if err := os.Symlink(header.Linkname, targetPath); err != nil {
-				return fmt.Errorf("create symlink %s: %w", targetPath, err)
+			// Layer 1 — validate symlink target lexically before creating.
+			// The symlink itself is never followed during creation.
+			relParentDir := filepath.Dir(relPath)
+			if err := validateSymlinkTarget(relParentDir, header.Linkname, dstHostPath); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping unsafe symlink %q (target %q): %v\n",
+					header.Name, header.Linkname, err)
+				if _, err := io.Copy(io.Discard, tr); err != nil {
+					return fmt.Errorf("skip unsafe entry content: %w", err)
+				}
+				continue
 			}
+			// Layer 2 — create symlink relative to a secured parent fd
+			// (symlinkat). The created symlink is never followed.
+			if err := se.CreateSymlink(relPath, header.Linkname); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping symlink %q: %v\n", header.Name, err)
+				if _, err := io.Copy(io.Discard, tr); err != nil {
+					return fmt.Errorf("skip unsafe entry content: %w", err)
+				}
+			}
+
+		case tar.TypeLink:
+			// Hardlinks reference another archive entry by header.Linkname.
+			// Layer 1 — validate both the destination and source paths lexically.
+			if _, err := safeExtractPath(dstHostPath, header.Linkname); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping unsafe hardlink %q (source %q escapes root): %v\n",
+					header.Name, header.Linkname, err)
+				if _, err := io.Copy(io.Discard, tr); err != nil {
+					return fmt.Errorf("skip unsafe entry content: %w", err)
+				}
+				continue
+			}
+			relSrc := filepath.Clean(header.Linkname)
+			// Layer 2 — create hardlink using secured fd traversal + linkat.
+			// The source is verified to be a regular file (not a symlink) via
+			// fstatat(AT_SYMLINK_NOFOLLOW) before linking.
+			if err := se.CreateHardlink(relPath, relSrc); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping hardlink %q -> %q: %v\n",
+					header.Name, header.Linkname, err)
+				if _, err := io.Copy(io.Discard, tr); err != nil {
+					return fmt.Errorf("skip unsafe entry content: %w", err)
+				}
+			}
+
 		default:
-			// Skip unsupported file types (e.g., device files, FIFOs)
-			// but don't fail
+			// Skip unsupported file types (device files, FIFOs, etc.) but don't fail.
 		}
 	}
 
