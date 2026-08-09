@@ -1,4 +1,57 @@
-# 🎉 gacils v1.4.2 — Critical Error Handling Fixes and Release Verification
+# 🎉 gacils — Release Notes
+
+---
+
+## 🚧 Upcoming Release (Unreleased)
+
+### 🔒 Secure Tar Extraction Hardening
+
+This release hardens the container-to-host tar extraction pipeline against
+path traversal, symlink, hardlink, and TOCTOU race-condition attacks.
+
+**What changed:**
+
+- **New secure extraction primitive** (`internal/dockerx/secure_extract_linux.go`):
+  A descriptor-based, kernel-enforced extraction security module for Linux.
+
+- **Two-layer security architecture** in `CopyFromContainer`:
+  - Layer 1: `safeExtractPath` validates archive entry paths, rejecting
+    null bytes, absolute paths, and path traversal (`../`).
+  - Layer 2: `secureExtractor` opens the extraction root as a file
+    descriptor and performs all operations relative to it using
+    `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` on Linux 5.6+.
+
+- **O_NOFOLLOW on file creation**: prevents writing through a symlink at
+  the destination's final path component.
+
+- **Secure symlink creation**: uses `symlinkat` relative to a secured
+  parent fd; the created symlink is never followed during creation.
+  Archive symlink targets are pre-validated by `validateSymlinkTarget`.
+
+- **Secure hardlink creation**: source is opened with `O_NOFOLLOW`,
+  verified as a regular file via `fstat`, then linked with
+  `linkat(AT_EMPTY_PATH)`. Falls back to `/proc/self/fd` on WSL2 (which
+  returns ESRCH for `AT_EMPTY_PATH`).
+
+- **Fallback for Linux <5.6 and WSL2**: when `openat2` is unavailable or
+  returns `EXDEV`, the extractor falls back to component-by-component
+  `openat` with `/proc/self/fd` path verification. This fallback has a
+  narrower — but still protective — race window compared to the
+  kernel-atomic `openat2` path.
+
+**Security tests**: 48 new tests across two files
+(`copy_test.go` with 33 tests, `copy_security_test.go` with 15 tests,
+Linux-only) covering path traversal, symlink cycles/pivots/chains,
+hardlink attacks, TOCTOU races, null-byte injection, and path-prefix
+collisions.
+
+> **Note:** The secure extraction code is Linux-only (`//go:build linux`).
+> macOS and native Windows are not supported as build targets. WSL2 is
+> fully supported via fallback paths.
+
+---
+
+## 🎉 gacils v1.4.2 — Critical Error Handling Fixes and Release Verification
 
 We are pleased to announce **v1.4.2** of `gacils` (GitHub Actions CI Local Simulator). This release fixes a critical error handling issue where several CLI stub commands would silently exit with code 0 (success) instead of reporting a proper error, and introduces a complete release verification system to prevent similar issues in future releases.
 
@@ -74,7 +127,7 @@ go install github.com/0n6k4v-Coder/github-action-ci-local-simulator/cmd/gacils@v
 
 **System requirements:**
 - [Docker Engine](https://docs.docker.com/get-docker/) running locally
-- [Go 1.22+](https://golang.org/dl/) (only required for building from source)
+- [Go 1.26](https://golang.org/dl/) (only required for building from source)
 
 ---
 
@@ -172,12 +225,12 @@ A huge thank you to all early adopters, contributors, and the open-source commun
 
 ## 📋 What's Next
 
-- **v1.1**: Enhanced event trigger simulation and synthetic event payload generator CLI.
-- **v1.2**: Terminal UI (TUI) dashboard for live job and container monitoring.
-- **v1.3**: Native support for reusable workflows (`jobs.<job_id>.uses`).
+- **v1.5**: Enhanced event trigger simulation and synthetic event payload generator CLI.
+- **v1.6**: Terminal UI (TUI) dashboard for live job and container monitoring.
+- **v1.7**: Native support for reusable workflows (`jobs.<job_id>.uses`).
 
 ---
 
 ## Full Changelog
 
-**Full Changelog**: https://github.com/0n6k4v-Coder/github-action-ci-local-simulator/commits/v1.0.0
+**Full Changelog**: https://github.com/0n6k4v-Coder/github-action-ci-local-simulator/commits/v1.4.2

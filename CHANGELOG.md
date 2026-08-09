@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **Secure tar extraction hardening** for container-to-host file copies
+  - New `internal/dockerx/secure_extract_linux.go`: descriptor-based,
+    kernel-enforced extraction security primitive (Linux only, `go:build linux`)
+  - Refactored `CopyFromContainer` to use a two-layer security architecture:
+    layer 1 — `safeExtractPath` lexical validation (null bytes, absolute paths,
+    `../` traversal); layer 2 — `secureExtractor` fd-based traversal with
+    `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` (Linux 5.6+)
+  - File creation uses `O_NOFOLLOW` to prevent writing through a symlink at
+    the final path component
+  - Symlink creation uses `symlinkat` relative to a secured parent fd
+  - Hardlink creation uses `openat(O_NOFOLLOW)` + `fstat(S_IFREG)` +
+    `linkat(AT_EMPTY_PATH)`, with `/proc/self/fd` fallback for WSL2
+  - `validateSymlinkTarget` rejects archive symlinks whose target escapes the
+    extraction root while permitting internal absolute/relative symlinks
+  - Fallback path (Linux <5.6 / WSL2 EXDEV): component-by-component `openat`
+    with `/proc/self/fd` verification — a narrower but still protective race
+    window compared to the kernel-atomic `openat2` path
+  - New security test suites: `internal/dockerx/copy_test.go` (33 tests) and
+    `internal/dockerx/copy_security_test.go` (15 tests, Linux-only), covering
+    path traversal, absolute paths, null bytes, malicious/pre-existing symlinks,
+    symlink pivots, symlink chains/cycles, hardlink attacks, hardlink
+    symlink-source rejection, final-component races, directory races, TOCTOU
+    resistance, and path-prefix collision
+
 ## [1.4.2] - 2026-08-08
 
 ### Fixed

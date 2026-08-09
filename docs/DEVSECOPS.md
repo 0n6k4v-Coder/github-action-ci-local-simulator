@@ -68,6 +68,13 @@ PRs, or alter branch protection.
 | Unit tests       | `go test -short ./... -timeout 120s`   | Run unit tests (skip Docker-dependent)   |
 | Race detector    | `go test -race ./internal/cli/`        | Detect data races in CLI layer           |
 
+> **Note:** The CI race detector step covers only `./internal/cli/`. The
+> `internal/dockerx/` package — which contains concurrency-sensitive
+> TOCTOU race tests in `copy_security_test.go` — is not covered by the
+> CI race detector. Security regression tests in `internal/dockerx/`
+> should be added to CI race coverage in a future iteration. See
+> `docs/DESIGN.md` §37 for the extraction security architecture.
+
 The `-short` flag follows the project's convention (matching
 `scripts/validate-release.sh`) to skip Docker-dependent integration/e2e
 tests, ensuring CI is fast and deterministic.
@@ -251,7 +258,48 @@ CI does **not** automate any part of the release process.
 
 ---
 
-## 9. DevSecOps Checklist
+## 9. Security Test Coverage
+
+### Secure Extraction Tests
+
+The `internal/dockerx/` package contains a dedicated security test suite
+for the tar extraction pipeline (introduced in commit `552b2f9`):
+
+| File | Tests | Build Constraint | Notes |
+|------|-------|-------------------|-------|
+| `copy_test.go` | 33 tests | None (all platforms) | Secure extraction functional tests |
+| `copy_security_test.go` | 15 tests | `//go:build linux` | Security regression + concurrency tests |
+
+**Test categories covered:**
+
+| Category | Tests |
+|----------|-------|
+| Path traversal (`../`, nested, absolute) | `TestSecureExtractionBasicTraversal`, `TestSecureExtractionNestedTraversal`, `TestSafeExtractPath` (8 cases), `TestSafeExtractPathEdgeCases` (8 cases) |
+| Null-byte injection | `TestExtractNullByteInjection` |
+| Malicious symlinks / symlink pivot | `TestSecureExtractionMaliciousSymlink`, `TestSecureExtractionSymlinkPivot` |
+| Pre-existing symlinks | `TestExtractPreExistingSymlinkEscape`, `TestExtractNestedPreExistingSymlink`, `TestExtractPreExistingSymlinkToRoot` |
+| Symlink chains / cycles | `TestExtractSymlinkChainEscape`, `TestExtractSymlinkCyclePreExisting`, `TestExtractArchiveSymlinkCycle` |
+| Hardlink attacks | `TestSecureExtractionHardlinkEscape`, `TestExtractHardlinkSourceIsSymlink`, `TestSecureExtractorCreateHardlink` |
+| TOCTOU / concurrency races (5 skipped in `-short`) | `TestExtractTOCTOURaceResistance`, `TestExtractHardlinkConcurrentSymlinkSwap`, `TestExtractNestedDirectoryConcurrentSwap`, `TestExtractNestedDirectoryConcurrentSymlinkRace`, `TestExtractFinalComponentSymlinkSwap` |
+| Directory pivot / concurrent swap | `TestExtractDirectoryPivot` |
+| Path-prefix collision | `TestExtractPathPrefixCollision` |
+| Absolute internal symlinks | `TestExtractAbsoluteInternalSymlink` |
+| Symlink target validation | `TestValidateSymlinkTarget` (9 lexical cases) |
+| secureExtractor primitives | `TestSecureExtractorDirectOpenDir`, `TestSecureExtractorCreateFile` (O_NOFOLLOW), `TestSecureExtractorCreateSymlink` (symlinkat), `TestSecureExtractorNonexistentComponent`, `TestSecureExtractorExternalSymlinkReject`, `TestSecureExtractorInternalRelativeSymlinkAllowed` |
+
+**CI coverage notes:**
+
+- `copy_security_test.go` is `//go:build linux` only — it does not compile
+  on macOS or Windows.
+- Five concurrency/race tests are skipped under `-short` mode (they use
+  `t.Skip`), so `go test -short ./...` does not exercise them.
+- The race detector step in CI (`go test -race ./internal/cli/`) does **not**
+  cover `internal/dockerx/`. Running the race detector against the dockerx
+  security tests would require `go test -race ./internal/dockerx/`.
+
+---
+
+## 10. DevSecOps Checklist
 
 ### Implemented
 
@@ -264,6 +312,8 @@ CI does **not** automate any part of the release process.
 - [x] No hardcoded secrets
 - [x] No fork PR credential exposure
 - [x] Documentation of DevSecOps workflow (`DEVSECOPS.md`)
+- [x] Secure tar extraction test suite (`copy_test.go`, `copy_security_test.go`)
+- [x] SECURITY.md documents extraction security scope and mitigations
 
 ### Requires GitHub Repository Configuration
 
@@ -282,3 +332,5 @@ CI does **not** automate any part of the release process.
 - Consider adding `govulncheck` for Go vulnerability detection in CI
 - Consider adding a dependency vulnerability scan action
 - Consider adding SBOM (Software Bill of Materials) generation
+- Consider expanding CI race detector from `./internal/cli/` to
+  `./internal/dockerx/` to cover TOCTOU race tests

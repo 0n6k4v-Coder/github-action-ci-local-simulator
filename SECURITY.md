@@ -84,6 +84,41 @@ This project's relevant security surface:
 - **Expression evaluation**: The workflow expression engine evaluates
   user-supplied workflow expressions; injection or sandbox-escape issues
   are in-scope.
+- **Tar extraction (container-to-host)**: When `CopyFromContainer`
+  extracts a tar stream from a container to the host filesystem, archive
+  entries are treated as untrusted input. The extraction pipeline
+  applies a two-layer security architecture:
+
+  - **Layer 1 — Lexical validation** (`safeExtractPath`): rejects null-byte
+    injection, absolute archive paths, and path traversal (`../`).
+  - **Layer 2 — Descriptor-based traversal** (`secureExtractor`,
+    `internal/dockerx/secure_extract_linux.go`): opens the extraction root
+    as a file descriptor and performs all filesystem operations relative to
+    that fd. On Linux 5.6+ uses `openat2(RESOLVE_BENEATH |
+    RESOLVE_NO_MAGICLINKS)` for kernel-atomic path containment. On Linux
+    <5.6 and on WSL2 (which returns EXDEV for absolute internal symlinks),
+    falls back to component-by-component `openat` with `/proc/self/fd`
+    path verification.
+  - **Final-component protection**: file creation uses `O_NOFOLLOW` to
+    prevent writing through a symlink at the destination path. Symlink
+    creation uses `symlinkat` (never followed during creation). Hardlink
+    creation uses `openat(O_NOFOLLOW)` + `fstat` to verify the source is a
+    regular file, then `linkat(AT_EMPTY_PATH)` with a `/proc/self/fd`
+    fallback for WSL2 (which returns ESRCH for `AT_EMPTY_PATH`).
+  - **Symlink target validation** (`validateSymlinkTarget`): rejects
+    archive symlink targets whose lexical resolution escapes the extraction
+    root; permits internal absolute and relative symlinks.
+  - **Path-prefix collision**: `safeExtractPath` prevents attacks such as
+    `/tmp/dst-evil` versus `/tmp/dst`.
+
+  The fallback path (Linux <5.6 and WSL2) has a narrower but still
+  protective race window compared to the kernel-atomic `openat2` path.
+  `openat2` with `RESOLVE_BENEATH` provides atomic, kernel-enforced
+  containment that cannot be bypassed by concurrent filesystem mutations;
+  the fallback path performs sequential `openat` calls with post-open
+  `/proc/self/fd` verification, which closes the window but cannot
+  eliminate it entirely. See `docs/DESIGN.md` §37 for the full
+  architecture and `docs/DEVSECOPS.md` for test coverage details.
 
 Out of scope (not considered security vulnerabilities):
 
@@ -92,6 +127,10 @@ Out of scope (not considered security vulnerabilities):
   simulator of trusted workflows).
 - Denial-of-service in workflow parsing that does not affect the host
   outside of the local simulation process.
+- Vulnerabilities in the fallback path of the extraction pipeline that
+  require the extraction root itself to have been pre-compromised by the
+  user (i.e., the user's own filesystem was already writable to an
+  attacker).
 
 ## Security Controls
 

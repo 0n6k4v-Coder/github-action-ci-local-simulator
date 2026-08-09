@@ -39,7 +39,7 @@ Primary goals:
 - Run `.github/workflows/*.yml` locally before pushing.
 - Reduce GitHub Actions minute usage.
 - Debug CI failures locally.
-- Work on Windows 10/11, macOS, and Linux.
+- Work on Linux and WSL2 (build target is Linux only).
 - Use Docker Desktop or Docker Engine.
 - Fail clearly on unsupported features.
 - Do not silently skip unsupported behavior.
@@ -65,7 +65,8 @@ This is not intended to replace GitHub Actions or compete with `act`. It is a le
 | Testing | Go testing + testify |
 | License | MIT |
 
-> **Note:** Go 1.22+ is sufficient for initial implementation. The design target is Go 1.26.x when available in the local toolchain.
+> **Note:** Go 1.26 is the minimum required version for building and developing
+> `gacils`. The project targets Go 1.26.x (matching `go.mod`).
 
 Docker client initialization must use:
 
@@ -80,28 +81,31 @@ client.WithAPIVersionNegotiation()
 
 | Platform | Support |
 |---|---:|
-| Windows 10/11 | Primary |
-| macOS Apple Silicon | Supported |
-| macOS Intel | Supported |
-| Linux Ubuntu | Supported |
-| Linux Debian | Supported |
+| Linux (native) | Primary |
+| Linux (WSL2) | Primary |
+| macOS | ❌ Not supported (build target) |
+| Windows (native) | ❌ Not supported (build target) |
+
+> **Note:** The Go binary only compiles on Linux (`//go:build linux` for
+> `secure_extract_linux.go`). macOS and native Windows cannot build the binary.
+> WSL2 works fully because it runs a real Linux kernel.
 
 Docker support:
 
 | Docker runtime | Support |
 |---|---:|
-| Docker Desktop on Windows | Supported |
-| Docker Desktop on macOS | Supported |
 | Docker Engine on Linux | Supported |
+| Docker Desktop on WSL2 | Supported |
+| Docker Desktop on macOS | N/A (binary does not compile) |
+| Docker Desktop on Windows | N/A (binary does not compile) |
 | Rootless Docker | Supported if Docker API is reachable |
 
 Default Docker endpoints:
 
 | OS | Endpoint |
-|---|---|
+|---|---:|
 | Linux | `unix:///var/run/docker.sock` |
-| macOS | `unix:///var/run/docker.sock` |
-| Windows | `npipe:////./pipe/docker_engine` |
+| WSL2 | `~/.docker/desktop/docker.sock` or `/mnt/wsl/docker-desktop/docker.sock` |
 
 Environment variables respected:
 
@@ -324,15 +328,23 @@ github-action-ci-local-simulator/
 │   │   ├── timeout.go
 │   │   └── result.go
 │   │
-│   ├── dockerx/
-│   │   ├── client.go
-│   │   ├── container.go
-│   │   ├── image.go
-│   │   ├── copy.go
-│   │   ├── exec.go
-│   │   ├── platform.go
-│   │   ├── socket.go
-│   │   └── volume.go
+│   ├── dockerx/            (container operations)
+│   │   ├── client.go        Docker client creation (WSL2 socket auto-detection)
+│   │   ├── container.go     Container lifecycle (create, start, exec, stop, rm)
+│   │   ├── image.go         Image pull, tag, and inspect
+│   │   ├── copy.go          Workspace/host-container tar copy + secure extraction
+│   │   ├── secure_extract_linux.go  Descriptor-based secure tar extraction (Linux)
+│   │   ├── exec.go          Exec into container
+│   │   ├── platform.go      Platform string parsing
+│   │   ├── services.go      Service container support
+│   │   ├── socket.go        Socket communication
+│   │   └── volume.go        Volume operations
+│   │   ├── copy_test.go     Workspace copy + secure extraction tests
+│   │   ├── copy_security_test.go  Security regression tests (Linux-only)
+│   │   ├── client_test.go   Docker client tests
+│   │   ├── image_offline_test.go  Offline image tests
+│   │   ├── image_platform_test.go  Platform image tests
+│   │   └── services_test.go Service container tests
 │   │
 │   ├── actions/
 │   │   ├── registry.go
@@ -1593,7 +1605,170 @@ On Windows, use Git index executable bit when available.
 
 ---
 
-## 37. Image Selection
+## 37. Workspace Copy Security Architecture
+
+### Direction: Host → Container
+
+Workspace files are copied into the running container via Docker's
+`CopyToContainer` API using a tar stream produced by `TarDirectory`.
+This direction is **not** security-sensitive from a path-traversal
+perspective because the source paths are host-controlled and the
+destination is inside the container.
+
+### Direction: Container → Host
+
+When files must be copied **from** the container back to the host
+(e.g., for artifact collection), `CopyFromContainer` reads the tar
+stream produced by the Docker daemon and extracts it to a host
+destination path. The archive entries in this stream are treated as
+**untrusted input** — a malicious or compromised action running inside
+the container could craft a tar stream with path-traversal entries,
+malicious symlinks, or dangerous hardlinks.
+
+The extraction is performed by `extractTarStream`
+(`internal/dockerx/copy.go`), which implements a two-layer security
+architecture.
+
+### Layer 1 — Lexical Validation
+
+`safeExtractPath(root, name)` validates each archive entry path before
+any filesystem operation:
+
+- Rejects null bytes (defense-in-depth against C-string truncation in
+  syscalls).
+- Rejects absolute paths (e.g., `/etc/passwd`).
+- Rejects path traversal via `../` using `filepath.Rel` + prefix check.
+- Computes a cleaned absolute target path.
+
+This is cheap defense-in-depth; it is **not** the security boundary.
+It prevents obviously malicious paths from reaching Layer 2.
+
+### Layer 2 — Descriptor-Based Traversal
+
+`secureExtractor` (`internal/dockerx/secure_extract_linux.go`) opens
+the extraction root as a file descriptor and performs all filesystem
+operations relative to that fd. This eliminates the TOCTOU window
+between path resolution and file write that existed in the previous
+path-based implementation.
+
+#### Linux openat2 path (Linux 5.6+)
+
+When `openat2` is available, the kernel provides **atomic,
+kernel-enforced** path containment:
+
+```text
+openat2(dirfd, relPath, {
+    Flags:   O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+    Resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+})
+```
+
+- `RESOLVE_BENEATH` — the kernel rejects any path component resolution
+  that would escape the root fd, atomically, even under concurrent
+  filesystem changes. Relative internal symlinks are followed.
+  Absolute internal symlinks (resolving within the root) are also
+  followed on compliant kernels.
+- `RESOLVE_NO_MAGICLINKS` — prevents `/proc/self/fd` style magic-link
+  escapes.
+- If `openat2` returns `ENOSYS`, it is globally disabled and the
+  fallback path is used for all subsequent operations.
+- If `openat2` returns `EXDEV` for an absolute internal symlink (some
+  kernels, including WSL2), the fallback path handles it correctly.
+
+#### Fallback path (Linux <5.6, or after ENOSYS)
+
+When `openat2` is unavailable, the extractor falls back to
+`traverseDirsManual`, which traverses the path component by component
+using `openat` (which follows symlinks normally). After each component
+open, the fd's canonical path is read from `/proc/self/fd/<n>` and
+verified to be within the extraction root via `verifyFDWithinRoot`.
+
+This fallback correctly handles both relative and absolute internal
+symlinks. However, it has a **narrower** — but still protective —
+race window: between two sequential `openat` calls, a concurrent
+attacker could swap a directory component to a symlink. The post-open
+verification detects and rejects this, but the window exists. The
+`openat2` path eliminates this window entirely.
+
+#### WSL2 behavior
+
+WSL2 implements a subset of `openat2`:
+
+- `openat2` with `RESOLVE_BENEATH` may return `EXDEV` for absolute
+  internal symlinks, triggering the automatic fallback to
+  `traverseDirsManual`.
+- `linkat` with `AT_EMPTY_PATH` returns `ESRCH`, triggering the
+  `/proc/self/fd` fallback for hardlink creation.
+- Otherwise, WSL2 uses the same fallback path as Linux <5.6.
+
+The fallback path's race window is present on WSL2 but is still
+protective against the attack classes that do not require real-time
+kernel atomicity.
+
+### File Creation (O_NOFOLLOW)
+
+`CreateFile` opens the final path component with `O_NOFOLLOW`:
+
+```text
+openat(parentFD, base, O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW|O_CLOEXEC)
+```
+
+If the final component is a symlink, `O_NOFOLLOW` causes the kernel
+to return `ELOOP` immediately. This prevents an attacker from swapping
+a file to a symlink between traversal and write (the classic
+final-component TOCTOU race).
+
+### Symlink Creation
+
+`CreateSymlink` creates symlinks via `symlinkat(target, parentFD,
+base)`. The parent directory is traversed securely. The created symlink
+is **never followed** during creation. Archive symlink targets are
+pre-validated by `validateSymlinkTarget` (Layer 1).
+
+### Symlink Target Validation
+
+`validateSymlinkTarget(relParentDir, target, extractionRoot)` is a
+lexical check applied to archive `TypeSymlink` entries before creation:
+
+- **Rejects**: relative targets that lexically escape the extraction
+  root, and absolute targets that resolve outside the extraction root.
+- **Allows**: relative targets staying within root, and absolute
+  targets that resolve within root (e.g., `/tmp/dst/subdir` when
+  extractionRoot is `/tmp/dst`).
+
+This is a lexical-only check; the `secureExtractor` prevents traversal
+through any created symlinks at extraction time via secured fd
+traversal.
+
+### Hardlink Creation
+
+`CreateHardlink(newRelPath, existingRelPath)` creates hardlinks safely:
+
+1. Source parent is traversed securely (fd-based).
+2. Source is opened with `O_NOFOLLOW` — if it is a symlink, `ELOOP`
+   is returned immediately.
+3. `fstat` verifies the source `st_mode & S_IFMT == S_IFREG` (regular
+   file only; rejects devices, FIFOs, sockets).
+4. `linkat(srcFD, "", dstParentFD, dstBase, AT_EMPTY_PATH)` creates
+   the hardlink to the exact inode referenced by `srcFD`. Since `srcFD`
+   was opened with `O_NOFOLLOW` on a verified regular file, this is
+   race-free — no path-string resolution occurs.
+5. **Fallback**: if `AT_EMPTY_PATH` returns `ESRCH` (WSL2), the
+   `/proc/self/fd/<n>` path is used as the source with
+   `AT_SYMLINK_FOLLOW`. This magic symlink always resolves to the fd's
+   inode, which is stable (inode-locked) regardless of directory entry
+   swaps.
+
+### Path-Prefix Collision
+
+`safeExtractPath` uses `filepath.Rel` and checks whether the result
+starts with `..`, which prevents the prefix-collision attack where
+`/tmp/dst` and `/tmp/dst-evil` would both pass a naive `strings.HasPrefix`
+check.
+
+---
+
+## 38. Image Selection
 
 Locked rule:
 
@@ -1639,7 +1814,7 @@ Error:
 
 ---
 
-## 38. `actions/checkout` Simulation
+## 39. `actions/checkout` Simulation
 
 Supported:
 
@@ -1684,7 +1859,7 @@ Example error:
 
 ---
 
-## 39. `actions/setup-python` Simulation
+## 40. `actions/setup-python` Simulation
 
 Supported:
 
@@ -1723,7 +1898,7 @@ Toolcache layout:
 
 ---
 
-## 40. Python Tool Cache
+## 41. Python Tool Cache
 
 Host cache:
 
@@ -1798,7 +1973,7 @@ Offline error:
 
 ---
 
-## 41. Secrets
+## 42. Secrets
 
 Secrets are not read from host environment automatically.
 
@@ -1848,7 +2023,7 @@ Unsupported GitHub API actions still fail even if token is provided.
 
 ---
 
-## 42. Timeout Handling
+## 43. Timeout Handling
 
 Support:
 
@@ -1893,7 +2068,7 @@ Flag:
 
 ---
 
-## 43. Logging
+## 44. Logging
 
 Default log directory:
 
@@ -1928,7 +2103,7 @@ Flag:
 
 ---
 
-## 44. Parallel Execution
+## 45. Parallel Execution
 
 Flag:
 
@@ -1965,7 +2140,7 @@ use strategy.max-parallel if present, otherwise all independent jobs
 
 ---
 
-## 45. CLI Commands
+## 46. CLI Commands
 
 ```sh
 gacils run
@@ -1979,7 +2154,7 @@ gacils version
 
 ---
 
-## 46. `gacils run` Flags
+## 47. `gacils run` Flags
 
 ```text
 -W, --workflow string
@@ -2083,7 +2258,7 @@ GitHub context override flags:
 
 ---
 
-## 47. `gacils list`
+## 48. `gacils list`
 
 ```sh
 gacils list
@@ -2114,7 +2289,7 @@ report     test       -
 
 ---
 
-## 48. `gacils init`
+## 49. `gacils init`
 
 ```sh
 gacils init
@@ -2166,7 +2341,7 @@ jobs:
 
 ---
 
-## 49. `gacils doctor`
+## 50. `gacils doctor`
 
 ```sh
 gacils doctor
@@ -2192,9 +2367,9 @@ Example output:
 ```text
 Core
   ✅ Docker API available        OK
-  ✅ Docker socket               npipe:////./pipe/docker_engine
+  ✅ Docker socket               unix:///var/run/docker.sock
   ✅ Docker platform             linux/amd64
-  ✅ gacils home writable        C:\Users\you\.gacils
+  ✅ gacils home writable        /home/you/.gacils
   ✅ Disk space                  58 GB available
 
 Images
@@ -2231,7 +2406,7 @@ Flag:
 
 ---
 
-## 50. `gacils clean`
+## 51. `gacils clean`
 
 ```sh
 gacils clean
@@ -2291,7 +2466,7 @@ Safety rule:
 
 ---
 
-## 51. Exit Codes
+## 52. Exit Codes
 
 | Code | Meaning |
 |---:|---|
@@ -2305,7 +2480,7 @@ Safety rule:
 
 ---
 
-## 52. Console Output
+## 53. Console Output
 
 Example:
 
@@ -2352,39 +2527,37 @@ stdout is not a TTY
 
 ---
 
-## 53. Cross-Platform Strategy
+## 54. Cross-Platform Strategy
 
-### Windows
-
-```text
-Handle C:\ paths.
-Use npipe Docker socket.
-Convert CRLF to LF by default with warning.
-Enable ANSI color support.
-Test on PowerShell, CMD, and Git Bash.
-```
-
-### macOS
-
-```text
-Support Apple Silicon and Intel.
-Use Docker Desktop socket.
-Default platform linux/amd64 for GitHub compatibility.
-Allow linux/arm64 for speed.
-```
-
-### Linux
+### Linux (native and WSL2)
 
 ```text
 Support Ubuntu and Debian.
 Support Docker Engine.
 Support rootless Docker if DOCKER_HOST is reachable.
 Use unix socket by default.
+Support WSL2 with Docker Desktop integration.
+```
+
+### macOS
+
+```text
+NOT SUPPORTED — the Go binary does not compile on macOS
+(secure_extract_linux.go is //go:build linux only).
+macOS users should use WSL2.
+```
+
+### Windows (native)
+
+```text
+NOT SUPPORTED — the Go binary does not compile on native Windows
+(secure_extract_linux.go is //go:build linux only).
+Windows users should use WSL2.
 ```
 
 ---
 
-## 54. Compatibility Policy
+## 55. Compatibility Policy
 
 Locked policy:
 
@@ -2397,7 +2570,7 @@ Do not silently skip unsupported behavior.
 Default mode:
 
 ```text
-GitHub-compatible + Windows-friendly
+GitHub-compatible + CRLF-preserved
 ```
 
 CRLF default:
@@ -2414,7 +2587,7 @@ gacils run --crlf=preserve --strict
 
 ---
 
-## 55. Build System
+## 56. Build System
 
 Go build:
 
@@ -2427,11 +2600,12 @@ Cross-build:
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/gacils_linux_amd64 ./cmd/gacils
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o dist/gacils_linux_arm64 ./cmd/gacils
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o dist/gacils_darwin_amd64 ./cmd/gacils
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o dist/gacils_darwin_arm64 ./cmd/gacils
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o dist/gacils_windows_amd64.exe ./cmd/gacils
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o dist/gacils_windows_arm64.exe ./cmd/gacils
 ```
+
+> **Note:** Cross-compilation for `GOOS=darwin` (macOS) and `GOOS=windows`
+> (native Windows) is intentionally omitted — the project does not support
+> building on macOS or native Windows due to `secure_extract_linux.go`
+> using `//go:build linux`.
 
 GoReleaser:
 
@@ -2441,7 +2615,7 @@ goreleaser release --snapshot --clean
 
 ---
 
-## 56. Installation
+## 57. Installation
 
 From source:
 
@@ -2481,7 +2655,7 @@ gacils version
 
 ---
 
-## 57. Phased Implementation Plan
+## 58. Phased Implementation Plan
 
 ### Phase 1 — Core Runner
 
@@ -2560,9 +2734,8 @@ gacils version
 ### Phase 5 — Platform Polish
 
 ```text
-□ Windows CRLF polish
-□ Windows npipe polish
-□ macOS Apple Silicon polish
+□ CRLF conversion polish (Linux/WSL2 file endings)
+□ WSL2 socket auto-detection polish
 □ Linux rootless Docker polish
 □ log cleanup
 □ gacils list
@@ -2573,7 +2746,7 @@ gacils version
 
 ---
 
-## 58. Acceptance Tests
+## 59. Acceptance Tests
 
 ### Simple run
 
@@ -2894,7 +3067,7 @@ exit code 3
 
 ---
 
-## 59. Final Locked Decisions
+## 60. Final Locked Decisions
 
 ```text
 Repo name:

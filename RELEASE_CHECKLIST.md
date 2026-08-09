@@ -169,18 +169,32 @@ This script checks:
 - [ ] Tag points to the correct commit
 - [ ] Version string in code matches the tag
 
-## 9. Push & Verify
+## 10. Push & Verify
 
 - [ ] `git push origin main` succeeds
 - [ ] `git push origin vX.Y.Z` succeeds
 - [ ] Verify tag exists: `git ls-remote --tags origin | grep vX.Y.Z`
 - [ ] Verify on GitHub: tag visible in the Releases page
 
-## 10. Post-Release
+## 11. Post-Release
 
 - [ ] Notify users / stakeholders
 - [ ] Monitor for immediate issues
 - [ ] Update project status documentation
+
+---
+
+## 12. Security Extraction Verification
+
+Before release, verify the secure tar extraction test suite:
+
+- [ ] `go test -v ./internal/dockerx/ -run 'Secure|Extract|SafeExtract|Validate' -timeout 5m` passes
+- [ ] `go test -race -count=1 ./internal/dockerx/ -timeout 5m` passes (Linux only —
+      `copy_security_test.go` uses `//go:build linux`)
+- [ ] `copy_security_test.go` concurrency tests not skipped: run without `-short`
+- [ ] All 48 extraction tests pass (33 in `copy_test.go`, 15 in `copy_security_test.go`)
+- [ ] `SECURITY.md` Security Scope includes the tar extraction attack surface
+- [ ] `CHANGELOG.md` [Unreleased] section documents the secure extraction hardening
 
 ---
 

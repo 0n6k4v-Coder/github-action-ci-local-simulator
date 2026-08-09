@@ -49,6 +49,10 @@
 
 ### Security & UX
 - **Automatic Secrets Masking**: Length-descending secret replacement engine preventing partial leakage in terminal logs.
+- **Secure Container-to-Host Extraction**: Tar streams copied from containers are extracted through a two-layer security
+  pipeline — lexical path validation (`safeExtractPath`) plus descriptor-based, `openat2(RESOLVE_BENEATH)` containment
+  with `O_NOFOLLOW` final-component protection and `/proc/self/fd` fallback (Linux <5.6 / WSL2). See [Security Policy](SECURITY.md)
+  and [DESIGN §37](docs/DESIGN.md) for details.
 - **Rich Error Hints**: Actionable troubleshooting suggestions for YAML syntax, missing context keys, or Docker errors.
 - **CI Exit Codes**: Accurate process exit codes reflecting overall workflow execution results.
 
@@ -64,7 +68,7 @@ Download the pre-compiled binary for your operating system and architecture from
 
 ### Prerequisites
 - [Docker Engine](https://docs.docker.com/get-docker/) running locally.
-- [Go 1.22+](https://golang.org/dl/) (only required if building from source).
+- [Go 1.26](https://golang.org/dl/) (only required if building from source).
 
 ## 🐧 WSL2 + Docker Desktop Support
 
@@ -127,7 +131,7 @@ If you encounter Docker connection issues on WSL2:
 | Platform | Status | Notes |
 |----------|--------|-------|
 | Linux (native Docker) | ✅ Full support | Default socket: `/var/run/docker.sock` |
-| WSL2 + Docker Desktop | ✅ Full support | Auto-detects WSL2 socket paths |
+| WSL2 + Docker Desktop | ✅ Full support | Auto-detects WSL2 socket paths; tar extraction uses `/proc/self/fd` fallback (openat2 `RESOLVE_BENEATH` unavailable) |
 | macOS + Docker Desktop | ⚠️ Untested | Should work with `/var/run/docker.sock` |
 | Windows (native) | ❌ Not supported | Requires WSL2 |
 
@@ -291,12 +295,12 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ['1.21', '1.22']
+        go-version: ['1.26']
         os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
       - name: Run Tests

@@ -60,7 +60,7 @@ The tool must:
 1. Run GitHub Actions workflow files locally.
 2. Reduce GitHub Actions minute usage.
 3. Allow fast debugging of CI failures.
-4. Work on Windows, macOS, and Linux.
+4. Work on Linux and WSL2 (build target is Linux only).
 5. Use Docker containers to simulate GitHub-hosted Ubuntu runners.
 6. Fail clearly when encountering unsupported features.
 7. Require no modification to workflow files for supported features.
@@ -105,12 +105,16 @@ The tool is not intended to:
 The tool must support:
 
 | OS | Requirement |
-|---|---|
-| Windows 10/11 | Primary platform |
-| macOS Apple Silicon | Supported |
-| macOS Intel | Supported |
-| Ubuntu Linux | Supported |
-| Debian Linux | Supported |
+|---|---:|
+| Linux (Ubuntu) | Primary platform |
+| Linux (Debian) | Supported |
+| Linux (WSL2) | Primary platform |
+| macOS | ❌ Not supported (build target) |
+| Windows (native) | ❌ Not supported (build target) |
+
+> **Note:** The Go binary only compiles on Linux (`//go:build linux`
+> for `secure_extract_linux.go`). macOS and native Windows cannot build
+> the binary. WSL2 works fully because it runs a real Linux kernel.
 
 ### 4.2 Docker Runtime
 
@@ -119,19 +123,19 @@ The tool requires Docker.
 Supported runtimes:
 
 | Runtime | Requirement |
-|---|---|
-| Docker Desktop on Windows | Required |
-| Docker Desktop on macOS | Required |
+|---|---:|
+| Docker Desktop on WSL2 | Required |
 | Docker Engine on Linux | Required |
 | Rootless Docker | Supported if Docker API is reachable |
+| Docker Desktop on macOS | N/A (binary does not compile) |
+| Docker Desktop on Windows | N/A (binary does not compile) |
 
 Default Docker endpoints:
 
 | OS | Endpoint |
-|---|---|
+|---|---:|
 | Linux | `unix:///var/run/docker.sock` |
-| macOS | `unix:///var/run/docker.sock` |
-| Windows | `npipe:////./pipe/docker_engine` |
+| WSL2 | `~/.docker/desktop/docker.sock` or `/mnt/wsl/docker-desktop/docker.sock` |
 
 The tool must respect:
 
@@ -149,7 +153,7 @@ DOCKER_CERT_PATH
 | Item | Requirement |
 |---|---|
 | Language | Go |
-| Go version | Go 1.26 target; Go 1.22+ acceptable during development |
+| Go version | Go 1.26 |
 | CLI framework | Cobra |
 | YAML parser | `gopkg.in/yaml.v3` |
 | Docker client | Official Docker Engine API Go SDK |
@@ -179,8 +183,6 @@ The build system must support:
 
 ```text
 GOOS=linux
-GOOS=darwin
-GOOS=windows
 ```
 
 and:
@@ -905,8 +907,6 @@ The tool should prefer tar stream copy over bind mounts.
 Reasons:
 
 ```text
-Windows path compatibility
-macOS file sharing issues
 Linux UID/GID issues
 CRLF normalization control
 closer GitHub Actions behavior
@@ -1295,4 +1295,73 @@ The tool must:
 2. Mask secrets in logs.
 3. Not call GitHub APIs.
 4. Not require GitHub credentials for local execution.
-5. Warn when `GITHUB
+5. Warn when `GITHUB_TOKEN` is simulated as an empty string by default.
+
+### 43.1 Tar Extraction Security Requirements
+
+All container-to-host tar extraction (`CopyFromContainer` /
+`CopyContainerToHost`) must satisfy the following requirements:
+
+**R43.1.1 Path Traversal Prevention**
+The `safeExtractPath` function must reject:
+- Null bytes in archive entry names (defense-in-depth against C-string truncation).
+- Absolute paths in archive entries.
+- Relative path traversal via `../` (including nested and encoded variants).
+
+**R43.1.2 Descriptor-Based Extraction**
+The `secureExtractor` must open the extraction root as a file descriptor
+and perform all filesystem operations relative to that fd. Path-string
+operations (`filepath.Join`, `os.OpenFile`, `os.MkdirAll`) must not be
+used for archive-controlled paths.
+
+**R43.1.3 Kernel-Enforced Containment (Linux 5.6+)**
+When `openat2` is available, it must be invoked with
+`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS` to provide kernel-atomic path
+containment. If `openat2` returns `ENOSYS`, it must be globally disabled
+and the fallback path used for all subsequent operations.
+
+**R43.1.4 Fallback Path Verification**
+The fallback path (Linux <5.6, or after `ENOSYS`) must verify each
+directory component via `/proc/self/fd` path comparison after `openat`.
+The fallback has a narrower race window than `openat2` and must be
+documented as such.
+
+**R43.1.5 Final-Component Protection**
+File creation must use `O_NOFOLLOW` on the final path component. If the
+component is a symlink, the kernel must return `ELOOP` and the entry
+must be skipped.
+
+**R43.1.6 Symlink Creation**
+Symlink creation must use `symlinkat` relative to a secured parent fd.
+The created symlink must never be followed during creation. Archive
+symlink targets must be pre-validated by `validateSymlinkTarget`.
+
+**R43.1.7 Symlink Target Validation**
+`validateSymlinkTarget` must reject relative targets that lexically
+escape the extraction root and absolute targets that resolve outside
+the root. It must allow absolute targets that resolve within the root
+(e.g., `/tmp/dst/subdir` when root is `/tmp/dst`) and relative targets
+staying within root.
+
+**R43.1.8 Hardlink Source Validation**
+Hardlink source creation must:
+- Open the source with `O_NOFOLLOW` (rejects symlinks immediately via `ELOOP`).
+- Verify the source is a regular file via `fstat` (`S_IFMT == S_IFREG`).
+- Use `linkat(AT_EMPTY_PATH)` to create the hardlink from the fd.
+- Fall back to `/proc/self/fd` path with `AT_SYMLINK_FOLLOW` when
+  `AT_EMPTY_PATH` returns `ESRCH` (WSL2).
+
+**R43.1.9 Path-Prefix Collision**
+Path containment checks must use `filepath.Rel` and reject results
+starting with `..`, not naive `strings.HasPrefix`.
+
+**R43.1.10 Unsafe Entry Handling**
+On security errors, the extractor must drain the remaining content of
+the unsafe tar entry (`io.Copy(io.Discard, tr)`) and continue with the
+next entry. Extraction must not halt entirely on a single malicious entry.
+
+**R43.1.11 Platform Support**
+Secure extraction is implemented for Linux only (`//go:build linux`).
+WSL2 is supported via the fallback paths (`openat2 EXDEV` → `/proc/self/fd`
+traversal, `AT_EMPTY_PATH ESRCH` → `/proc/self/fd` hardlink fallback).
+macOS and native Windows are not supported as build targets.
