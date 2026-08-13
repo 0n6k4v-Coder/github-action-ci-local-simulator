@@ -35,17 +35,80 @@ func NewJobRunner(cli *client.Client, offline bool, platform string, crlf string
 }
 
 // RunJob executes a job in a Docker container.
-func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData) (*JobResult, error) {
+func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData, inputs *RunInputs) (*JobResult, error) {
 	// Generate job instance ID
 	jobInstanceID := fmt.Sprintf("%s-%s", jobID, generateShortID())
 	job.SetInstanceID(jobInstanceID)
 
+	// --- Phase E: Resolve execution context from inputs ---
+	// Resolve inputs (nil-safe for backward compatibility)
+	var resInputs ResolutionInputs
+	if inputs != nil {
+		// Determine repository owner/name for ResolutionInputs
+		repoOwner, repoName := "", ""
+		if inputs.Repository != "" {
+			parts := strings.SplitN(inputs.Repository, "/", 2)
+			if len(parts) == 2 {
+				repoOwner, repoName = parts[0], parts[1]
+			} else {
+				repoName = inputs.Repository
+			}
+		}
+		resInputs = inputs.ToResolutionInputs(wf.On, workspacePath, repoOwner, repoName)
+	} else {
+		// LocalSim fallback — no PR inputs
+		resInputs = ResolutionInputs{
+			WorkflowOn:    wf.On,
+			WorkspacePath: workspacePath,
+		}
+	}
+
+	// Resolve the execution context
+	res, err := ResolveInputs(resInputs)
+	if err != nil {
+		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("resolve inputs: %w", err)}, nil
+	}
+
+	// Build the merge-state checkout (steps 5-6)
+	checkout, err := MaterializeMergeState(ctx, res)
+	if err != nil {
+		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("materialize merge state: %w", err)}, nil
+	}
+
+	execCtx := BuildExecutionContext(res, checkout)
+	if err := execCtx.Validate(); err != nil {
+		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("validate execution context: %w", err)}, nil
+	}
+
+	// Clean up the merge tree temp dir after the job completes.
+	// The merge tree is materialized into the container workspace during
+	// setupContainerGitRepo, so the host temp dir is no longer needed after.
+	if checkout.MergeTreePath != "" {
+		defer os.RemoveAll(checkout.MergeTreePath)
+	}
+
+	// Materialize event payload to GITHUB_EVENT_PATH if available
+	if len(execCtx.EventData.Payload) > 0 {
+		if err := MaterializeEventPayload(execCtx); err != nil {
+			return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("materialize event payload: %w", err)}, nil
+		}
+	} else if execCtx.IsGitHubParity() && execCtx.Event == "pull_request" {
+		// Fallback: generate a structured event payload
+		execCtx.EventData.Payload = GenerateFallbackPRPayload(execCtx)
+		if err := MaterializeEventPayload(execCtx); err != nil {
+			return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("materialize fallback payload: %w", err)}, nil
+		}
+	}
+
+	// --- Phase E: Build GitHub context from ExecutionContext (single source of truth) ---
+	githubContext := execCtx.EnvVars()
+
 	// Evaluate job-level if condition
 	if job.If != "" {
 		// Create a temporary expression context for job-level if
-		githubContext := buildGitHubContext(jobID, jobInstanceID)
 		runnerContext := buildRunnerContext()
 		exprContext := NewExpressionContext(workflowEnv, githubContext, runnerContext, NewStepOutputs())
+		exprContext.setGitHubEventFromPayload(execCtx)
 		exprContext.SetNeedsContext(needsCtx)
 		if job.GetMatrixContext() != nil {
 			exprContext.SetMatrix(job.GetMatrixContext())
@@ -95,7 +158,7 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 	job.SetGitHubPathPath(githubPathFile.Path())
 
 	// Prepare GitHub context
-	githubContext := buildGitHubContext(jobID, jobInstanceID)
+	// (githubContext was built above from ExecutionContext)
 	runnerContext := buildRunnerContext()
 
 	// Setup tracking variables and defer teardown for containers and network
@@ -202,14 +265,32 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("start container: %w", err)}, nil
 	}
 
-	// Copy workspace into container
+	// Copy workspace into container.
+	// In GitHubParity mode, the container workspace is populated from the
+	// merge tree (the result of the 3-way merge), NOT from the raw host
+	// workspace. This ensures the merge result is independent of arbitrary
+	// local workspace state.
+	workspaceSrc := workspacePath
+	if execCtx.IsGitHubParity() && execCtx.Checkout.MergeTreePath != "" {
+		workspaceSrc = execCtx.Checkout.MergeTreePath
+	}
 	if err := dockerx.CopyWorkspace(ctx, jr.cli, dockerx.CopyConfig{
-		SourcePath:  workspacePath,
+		SourcePath:  workspaceSrc,
 		TargetPath:  "/github/workspace",
 		ContainerID: containerID,
 	}); err != nil {
 		_ = dockerx.RemoveContainer(ctx, jr.cli, containerID)
 		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("copy workspace: %w", err)}, nil
+	}
+
+	// --- Phase E Step 6: Git repository / detached HEAD in container ---
+	// In GitHubParity mode, create a valid Git repository in the container
+	// with the merge-state commit as a detached HEAD.
+	if execCtx.IsGitHubParity() {
+		if err := setupContainerGitRepo(ctx, jr.cli, containerID, execCtx); err != nil {
+			_ = dockerx.RemoveContainer(ctx, jr.cli, containerID)
+			return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("setup container git repo: %w", err)}, nil
+		}
 	}
 
 	// Create directory structure for GITHUB_ENV, GITHUB_PATH, GITHUB_OUTPUT in the container
@@ -303,6 +384,7 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 
 	// Create expression context with matrix support
 	exprContext := NewExpressionContext(jobEnv, githubContext, runnerContext, stepOutputs)
+	exprContext.setGitHubEventFromPayload(execCtx)
 	exprContext.SetNeedsContext(needsCtx)
 	if job.GetMatrixContext() != nil {
 		exprContext.SetMatrix(job.GetMatrixContext())
@@ -453,6 +535,7 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 
 		// Update expression context with new env
 		exprContext = NewExpressionContext(jobEnv, githubContext, runnerContext, stepOutputs)
+		exprContext.setGitHubEventFromPayload(execCtx)
 		if job.GetMatrixContext() != nil {
 			exprContext.SetMatrix(job.GetMatrixContext())
 		}
@@ -483,6 +566,7 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 			newPath := strings.Join(paths, ":") + ":" + existingPath
 			jobEnv["PATH"] = newPath
 			exprContext = NewExpressionContext(jobEnv, githubContext, runnerContext, stepOutputs)
+			exprContext.setGitHubEventFromPayload(execCtx)
 			if job.GetMatrixContext() != nil {
 				exprContext.SetMatrix(job.GetMatrixContext())
 			}
@@ -623,24 +707,6 @@ func getRunsOn(job workflow.Job) string {
 // generateShortID generates a short unique ID.
 func generateShortID() string {
 	return fmt.Sprintf("%d", os.Getpid())
-}
-
-// buildGitHubContext builds the GitHub context environment variables.
-func buildGitHubContext(jobID, jobInstanceID string) map[string]string {
-	return map[string]string{
-		"GITHUB_WORKFLOW":    "workflow",
-		"GITHUB_JOB":         jobID,
-		"GITHUB_RUN_ID":      jobInstanceID,
-		"GITHUB_RUN_NUMBER":  "1",
-		"GITHUB_RUN_ATTEMPT": "1",
-		"GITHUB_REPOSITORY":  "local/repo",
-		"GITHUB_REF":         "refs/heads/main",
-		"GITHUB_REF_NAME":    "main",
-		"GITHUB_REF_TYPE":    "branch",
-		"GITHUB_SHA":         "0000000000000000000000000000000000000000",
-		"GITHUB_ACTOR":       "gacils",
-		"GITHUB_WORKSPACE":   "/github/workspace",
-	}
 }
 
 // buildRunnerContext builds the runner context environment variables.

@@ -38,7 +38,7 @@ func TestRunWorkflow_JobFilter_SingleJob(t *testing.T) {
 	runner := newWorkflowRunnerWithInterface(mockRunner)
 
 	ctx := context.Background()
-	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "lint", 0)
+	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "lint", 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestRunWorkflow_JobFilter_NoFilter(t *testing.T) {
 	runner := newWorkflowRunnerWithInterface(mockRunner)
 
 	ctx := context.Background()
-	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "", 0)
+	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "", 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestRunWorkflow_JobFilter_NonExistentJob(t *testing.T) {
 	runner := newWorkflowRunnerWithInterface(mockRunner)
 
 	ctx := context.Background()
-	_, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "nonexistent", 0)
+	_, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "nonexistent", 0, nil)
 
 	// Should return error for non-existent job
 	if err == nil {
@@ -123,7 +123,7 @@ type mockJobRunnerForFilter struct {
 	mu           sync.Mutex
 }
 
-func (m *mockJobRunnerForFilter) RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData) (*JobResult, error) {
+func (m *mockJobRunnerForFilter) RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData, inputs *RunInputs) (*JobResult, error) {
 	m.mu.Lock()
 	m.executedJobs = append(m.executedJobs, jobID)
 	m.mu.Unlock()
@@ -161,7 +161,7 @@ func TestRunWorkflow_JobFilter_WithDependencies(t *testing.T) {
 	runner := newWorkflowRunnerWithInterface(mockRunner)
 
 	ctx := context.Background()
-	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "build", 0)
+	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "build", 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestRunWorkflow_JobFilter_MatrixJob(t *testing.T) {
 	runner := newWorkflowRunnerWithInterface(mockRunner)
 
 	ctx := context.Background()
-	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "lint", 0)
+	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "lint", 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

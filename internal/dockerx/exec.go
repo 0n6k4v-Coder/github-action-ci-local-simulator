@@ -58,6 +58,50 @@ func ExecCommand(ctx context.Context, cli *client.Client, containerID, workingDi
 	}, nil
 }
 
+// ExecScript executes a script string inside a running container via stdin.
+func ExecScript(ctx context.Context, cli *client.Client, containerID, workingDir, script string) error {
+	execConfig := container.ExecOptions{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"bash", "-s"},
+		WorkingDir:   workingDir,
+	}
+
+	createResp, err := cli.ContainerExecCreate(ctx, containerID, execConfig)
+	if err != nil {
+		return fmt.Errorf("create exec: %w", err)
+	}
+
+	attachResp, err := cli.ContainerExecAttach(ctx, createResp.ID, container.ExecAttachOptions{})
+	if err != nil {
+		return fmt.Errorf("attach exec: %w", err)
+	}
+	defer attachResp.Close()
+
+	// Write the script to stdin and close it
+	go func() {
+		attachResp.Conn.Write([]byte(script))
+		attachResp.CloseWrite()
+	}()
+
+	// Read output (this blocks until the command finishes)
+	_, _, err = readExecOutput(attachResp.Reader)
+	if err != nil {
+		return fmt.Errorf("read exec output: %w", err)
+	}
+
+	// Check exit code
+	inspectResp, err := cli.ContainerExecInspect(ctx, createResp.ID)
+	if err != nil {
+		return fmt.Errorf("inspect exec: %w", err)
+	}
+	if inspectResp.ExitCode != 0 {
+		return fmt.Errorf("exec failed with exit code %d", inspectResp.ExitCode)
+	}
+
+	return nil
+}
+
 // readExecOutput reads stdout and stderr from the exec attach reader.
 // The Docker exec output uses a multiplexed format with 8-byte headers.
 func readExecOutput(reader io.Reader) (string, string, error) {

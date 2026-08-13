@@ -11,6 +11,7 @@ import (
 type ExpressionContext struct {
 	env           map[string]string
 	github        map[string]string
+	githubEvent   map[string]any
 	runner        map[string]string
 	stepOutputs   *StepOutputs
 	currentStepID string
@@ -46,6 +47,11 @@ func NewExpressionContext(
 // SetNeedsContext sets the needs context for expression evaluation.
 func (ec *ExpressionContext) SetNeedsContext(needs map[string]JobNeedsData) {
 	ec.needs = needs
+}
+
+// SetGitHubEvent sets the parsed event payload (github.event.*).
+func (ec *ExpressionContext) SetGitHubEvent(event map[string]any) {
+	ec.githubEvent = event
 }
 
 // SetMatrix sets the matrix context for expression evaluation.
@@ -464,6 +470,114 @@ func (ec *ExpressionContext) evaluateOperand(arg string) (string, error) {
 	return ec.evaluateContextPath(arg)
 }
 
+// evaluateGitHubContext resolves a github.* expression path.
+// Supports two-part paths (github.ref, github.sha, etc.) with case-insensitive
+// and GITHUB_ prefix lookups, and recursive nested paths like
+// github.event.pull_request.head.sha.
+func (ec *ExpressionContext) evaluateGitHubContext(parts []string) (string, error) {
+	if len(parts) < 2 {
+		return "", fmt.Errorf("github context requires at least one key: %s", strings.Join(parts, "."))
+	}
+	key := parts[1]
+
+	// Two-part: github.ref, github.sha, etc.
+	if len(parts) == 2 {
+		if value, ok := ec.github[key]; ok {
+			return value, nil
+		}
+		upperKey := strings.ToUpper(key)
+		if value, ok := ec.github[upperKey]; ok {
+			return value, nil
+		}
+		if value, ok := ec.github["GITHUB_"+upperKey]; ok {
+			return value, nil
+		}
+		return "", nil
+	}
+
+	// Nested: github.event.pull_request.head.sha etc.
+	// First key must be "event"
+	if key != "event" {
+		return "", fmt.Errorf("unsupported github context path: %s", strings.Join(parts, "."))
+	}
+	if ec.githubEvent == nil {
+		return "", nil
+	}
+	return resolveNestedPath(ec.githubEvent, parts[2:])
+}
+
+// resolveNestedPath walks a nested map[string]any or []any using the
+// provided path segments. Returns the string representation of the value
+// at the final path, or empty string if any segment is not found.
+func resolveNestedPath(data any, path []string) (string, error) {
+	current := data
+	for i, seg := range path {
+		isLast := i == len(path)-1
+		switch v := current.(type) {
+		case map[string]any:
+			// Try exact key, then case-insensitive
+			if val, ok := v[seg]; ok {
+				if isLast {
+					return formatAny(val), nil
+				}
+				current = val
+			} else {
+				// Case-insensitive fallback
+				found := false
+				for k, val := range v {
+					if strings.EqualFold(k, seg) {
+						if isLast {
+							return formatAny(val), nil
+						}
+						current = val
+						found = true
+						break
+					}
+				}
+				if !found {
+					return "", nil
+				}
+			}
+		case []any:
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(v) {
+				return "", nil
+			}
+			if isLast {
+				return formatAny(v[idx]), nil
+			}
+			current = v[idx]
+		default:
+			return "", nil
+		}
+	}
+	return formatAny(current), nil
+}
+
+// formatAny converts a JSON-decoded value to its string representation
+// matching GitHub Actions expression semantics.
+func formatAny(val any) string {
+	switch v := val.(type) {
+	case string:
+		return v
+	case bool:
+		if v {
+			return "true"
+		}
+		return "false"
+	case float64:
+		// JSON numbers are float64; format integers without decimal
+		if v == float64(int64(v)) {
+			return strconv.FormatInt(int64(v), 10)
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case nil:
+		return ""
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
 func (ec *ExpressionContext) evaluateContextPath(expr string) (string, error) {
 	expr = strings.TrimSpace(expr)
 
@@ -486,22 +600,7 @@ func (ec *ExpressionContext) evaluateContextPath(expr string) (string, error) {
 		return "", nil // Return empty string for missing env vars (GitHub behavior)
 
 	case "github":
-		if len(parts) != 2 {
-			return "", fmt.Errorf("github context requires exactly one key: %s", expr)
-		}
-		key := parts[1]
-		if value, ok := ec.github[key]; ok {
-			return value, nil
-		}
-		// Try case-insensitive key lookup for github context variables like github.ref / GITHUB_REF
-		upperKey := strings.ToUpper(key)
-		if value, ok := ec.github[upperKey]; ok {
-			return value, nil
-		}
-		if value, ok := ec.github["GITHUB_"+upperKey]; ok {
-			return value, nil
-		}
-		return "", nil
+		return ec.evaluateGitHubContext(parts)
 
 	case "runner":
 		if len(parts) != 2 {

@@ -13,6 +13,16 @@ type RunFlags struct {
 	CRLF     string
 	Platform string
 	Offline  bool
+
+	// PR execution parity flags (Phase E, Track A)
+	Event        string // --event (e.g. "pull_request")
+	Ref          string // --ref (e.g. "refs/pull/123/merge")
+	SHA          string // --sha (merge commit SHA)
+	EventPayload string // --event-payload (file path or inline JSON)
+	HeadRef      string // --head-ref (PR source branch)
+	BaseRef      string // --base-ref (PR target branch)
+	PRNumber     int    // --pr-number
+	Repository   string // --repository (owner/name)
 }
 
 // CleanFlags represents the clean command flags
@@ -33,6 +43,16 @@ func BindRunFlags(cmd *cobra.Command, flags *RunFlags) {
 	cmd.Flags().StringVar(&flags.CRLF, "crlf", "convert", "CRLF handling mode: convert | preserve | error (default: convert)")
 	cmd.Flags().StringVar(&flags.Platform, "platform", "", "Force container platform (e.g., linux/amd64)")
 	cmd.Flags().BoolVar(&flags.Offline, "offline", false, "Offline mode: do not pull images")
+
+	// PR execution parity flags (Phase E, Track A)
+	cmd.Flags().StringVar(&flags.Event, "event", "", "Override GitHub event type (e.g., pull_request, push)")
+	cmd.Flags().StringVar(&flags.Ref, "ref", "", "Override GITHUB_REF (e.g., refs/pull/123/merge)")
+	cmd.Flags().StringVar(&flags.SHA, "sha", "", "Override GITHUB_SHA (40-char hex merge commit SHA)")
+	cmd.Flags().StringVar(&flags.EventPayload, "event-payload", "", "Path to event payload JSON file (overrides GITHUB_EVENT_PATH)")
+	cmd.Flags().StringVar(&flags.HeadRef, "head-ref", "", "PR source branch name (GITHUB_HEAD_REF)")
+	cmd.Flags().StringVar(&flags.BaseRef, "base-ref", "", "PR target branch name (GITHUB_BASE_REF)")
+	cmd.Flags().IntVar(&flags.PRNumber, "pr-number", 0, "PR number (used to derive refs/pull/<N>/merge)")
+	cmd.Flags().StringVar(&flags.Repository, "repository", "", "Repository identity override (owner/name)")
 }
 
 // BindCleanFlags binds clean command flags

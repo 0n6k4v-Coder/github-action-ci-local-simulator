@@ -51,7 +51,7 @@ func TestRunWorkflow_Parallel_LimitsConcurrency(t *testing.T) {
 	ctx := context.Background()
 
 	// Run with parallel=2 (max 2 concurrent jobs)
-	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "", 2)
+	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "", 2, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestRunWorkflow_Parallel_ZeroMeansUnlimited(t *testing.T) {
 	ctx := context.Background()
 
 	// Run with parallel=0 (unlimited)
-	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "", 0)
+	result, err := runner.RunWorkflow(ctx, wf, wf, "/workspace", nil, "", 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -127,7 +127,7 @@ type mockParallelRunner struct {
 	mu           sync.Mutex
 }
 
-func (m *mockParallelRunner) RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData) (*JobResult, error) {
+func (m *mockParallelRunner) RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData, inputs *RunInputs) (*JobResult, error) {
 	m.mu.Lock()
 	m.executedJobs = append(m.executedJobs, jobID)
 	m.mu.Unlock()

@@ -12,7 +12,7 @@ import (
 )
 
 type jobRunnerInterface interface {
-	RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData) (*JobResult, error)
+	RunJob(ctx context.Context, job workflow.Job, jobID string, workflowEnv map[string]string, workflowDefaults *workflow.Defaults, wf *workflow.Workflow, workspacePath string, needsCtx map[string]JobNeedsData, inputs *RunInputs) (*JobResult, error)
 }
 
 // WorkflowRunner handles execution of workflows including job dependency ordering.
@@ -46,6 +46,7 @@ func (wr *WorkflowRunner) RunWorkflow(
 	workflowEnv map[string]string,
 	jobFilter string,
 	parallel int,
+	inputs *RunInputs,
 ) (*WorkflowResult, error) {
 	// 1. Validate needs graph
 	if err := ValidateNeeds(wf); err != nil {
@@ -218,7 +219,7 @@ func (wr *WorkflowRunner) RunWorkflow(
 
 						expJob := expandedWf.Jobs[id]
 						jobCtx := actions.WithJobID(ctx, id)
-						res, err := wr.jobRunner.RunJob(jobCtx, expJob, id, workflowEnv, wf.Defaults, wf, workspacePath, needsCtx)
+						res, err := wr.jobRunner.RunJob(jobCtx, expJob, id, workflowEnv, wf.Defaults, wf, workspacePath, needsCtx, inputs)
 						if err != nil {
 							instErrOnce.Do(func() {
 								instErr = fmt.Errorf("run job %s: %w", id, err)

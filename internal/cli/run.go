@@ -66,7 +66,16 @@ func newRunCmd() *cobra.Command {
 			}
 
 			// Execute workflows
-			return executeWorkflows(cmd.Context(), workflows, paths, flags.Job, flags.Offline, flags.Parallel, flags.Platform, flags.CRLF)
+			return executeWorkflows(cmd.Context(), workflows, paths, flags.Job, flags.Offline, flags.Parallel, flags.Platform, flags.CRLF, &runner.RunInputs{
+				Event:        flags.Event,
+				Ref:          flags.Ref,
+				SHA:          flags.SHA,
+				EventPayload: flags.EventPayload,
+				HeadRef:      flags.HeadRef,
+				BaseRef:      flags.BaseRef,
+				PRNumber:     flags.PRNumber,
+				Repository:   flags.Repository,
+			})
 		},
 	}
 
@@ -76,7 +85,7 @@ func newRunCmd() *cobra.Command {
 }
 
 // executeWorkflows executes the loaded workflows using Docker.
-func executeWorkflows(ctx context.Context, workflows []*workflow.Workflow, paths []string, jobFilter string, offline bool, parallel int, platform string, crlf string) error {
+func executeWorkflows(ctx context.Context, workflows []*workflow.Workflow, paths []string, jobFilter string, offline bool, parallel int, platform string, crlf string, inputs *runner.RunInputs) error {
 	// Create Docker client
 	cli, err := dockerx.CreateDockerClient()
 	if err != nil {
@@ -124,7 +133,7 @@ func executeWorkflows(ctx context.Context, workflows []*workflow.Workflow, paths
 			}
 		}
 
-		result, err := workflowRunner.RunWorkflow(ctx, wf, expandedWf, jobWorkspacePath, workflowEnv, jobFilter, parallel)
+		result, err := workflowRunner.RunWorkflow(ctx, wf, expandedWf, jobWorkspacePath, workflowEnv, jobFilter, parallel, inputs)
 		if err != nil {
 			if verr, ok := err.(*workflow.ValidationErrorWithCode); ok {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", verr)
