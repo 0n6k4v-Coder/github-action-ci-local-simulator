@@ -272,3 +272,170 @@ func TestBindRunFlags_FlagCount(t *testing.T) {
 			structFieldCount, registeredCount)
 	}
 }
+
+// --- DockerFlags tests (Track B, Task B2) ---
+
+// TestDockerFlags_Default verifies that a zero-value DockerFlags produces a
+// DockerConfig with expected zero/default values.
+func TestDockerFlags_Default(t *testing.T) {
+	df := DockerFlags{}
+	cfg, err := df.BuildDockerConfig()
+	if err != nil {
+		t.Fatalf("BuildDockerConfig failed: %v", err)
+	}
+
+	if cfg.Host != "" {
+		t.Errorf("expected empty Host, got %q", cfg.Host)
+	}
+	if cfg.Context != "" {
+		t.Errorf("expected empty Context, got %q", cfg.Context)
+	}
+	if cfg.TLSVerify {
+		t.Error("expected TLSVerify=false by default, got true")
+	}
+	if cfg.TLSVerifySet {
+		t.Error("expected TLSVerifySet=false by default, got true")
+	}
+	if cfg.CertPath != "" {
+		t.Errorf("expected empty CertPath, got %q", cfg.CertPath)
+	}
+}
+
+// TestDockerFlags_BindDockerFlags verifies all four Docker flags are registered.
+func TestDockerFlags_BindDockerFlags(t *testing.T) {
+	cmd := &cobra.Command{Use: "test"}
+	df := &DockerFlags{}
+	BindDockerFlags(cmd, df)
+
+	expectedFlags := []string{
+		"docker-host",
+		"docker-context",
+		"docker-tls-verify",
+		"docker-cert-path",
+	}
+
+	for _, flag := range expectedFlags {
+		if cmd.PersistentFlags().Lookup(flag) == nil {
+			t.Errorf("flag --%s was not registered", flag)
+		}
+	}
+}
+
+// TestDockerFlags_HostPropagation verifies --docker-host propagates through
+// BuildDockerConfig into DockerConfig.Host.
+func TestDockerFlags_HostPropagation(t *testing.T) {
+	df := DockerFlags{Host: "tcp://example.com:2375"}
+	cfg, err := df.BuildDockerConfig()
+	if err != nil {
+		t.Fatalf("BuildDockerConfig failed: %v", err)
+	}
+	if cfg.Host != "tcp://example.com:2375" {
+		t.Errorf("expected Host=tcp://example.com:2375, got %q", cfg.Host)
+	}
+}
+
+// TestDockerFlags_TLSVerifyPropagation verifies --docker-tls-verify propagates
+// through BuildDockerConfig into DockerConfig.TLSVerify as a bool.
+func TestDockerFlags_TLSVerifyPropagation(t *testing.T) {
+	tests := []struct {
+		name   string
+		value  string
+		expect bool
+	}{
+		{"true value", "true", true},
+		{"1 value", "1", true},
+		{"empty value", "", false},
+		{"0 value", "0", false},
+		{"false value", "false", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			df := DockerFlags{TLSVerify: tc.value}
+			cfg, err := df.BuildDockerConfig()
+			if err != nil {
+				t.Fatalf("BuildDockerConfig failed: %v", err)
+			}
+			if cfg.TLSVerify != tc.expect {
+				t.Errorf("with TLSVerify=%q, expected %v, got %v", tc.value, tc.expect, cfg.TLSVerify)
+			}
+		})
+	}
+}
+
+// TestDockerFlags_CertPathPropagation verifies --docker-cert-path propagates
+// through BuildDockerConfig into DockerConfig.CertPath.
+func TestDockerFlags_CertPathPropagation(t *testing.T) {
+	path := "/home/user/.docker"
+	df := DockerFlags{CertPath: path}
+	cfg, err := df.BuildDockerConfig()
+	if err != nil {
+		t.Fatalf("BuildDockerConfig failed: %v", err)
+	}
+	if cfg.CertPath != path {
+		t.Errorf("expected CertPath=%q, got %q", path, cfg.CertPath)
+	}
+}
+
+// TestDockerFlags_ContextPropagation verifies --docker-context propagates
+// through BuildDockerConfig into DockerConfig.Context, and that
+// ResolveContext returns an error for non-empty context values.
+func TestDockerFlags_ContextPropagation(t *testing.T) {
+	df := DockerFlags{Context: "my-context"}
+	cfg, err := df.BuildDockerConfig()
+	if err != nil {
+		t.Fatalf("BuildDockerConfig failed: %v", err)
+	}
+	if cfg.Context != "my-context" {
+		t.Errorf("expected Context=my-context, got %q", cfg.Context)
+	}
+
+	// ResolveContext must reject the context
+	_, err = cfg.ResolveContext()
+	if err == nil {
+		t.Fatal("expected error from ResolveContext for non-empty context, got nil")
+	}
+}
+
+// TestDockerFlags_TLSVerifySet verifies that when --docker-tls-verify is
+// explicitly supplied, TLSVerifySet is true, indicating the CLI flag should
+// override the DOCKER_TLS_VERIFY environment variable.
+func TestDockerFlags_TLSVerifySet(t *testing.T) {
+	tests := []struct {
+		name           string
+		value          string
+		expectVerify   bool
+		expectVerified bool
+	}{
+		{"true value", "true", true, true},
+		{"1 value", "1", true, true},
+		{"false value", "false", false, true},
+		{"0 value", "0", false, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			df := DockerFlags{TLSVerify: tc.value}
+			cfg, err := df.BuildDockerConfig()
+			if err != nil {
+				t.Fatalf("BuildDockerConfig failed: %v", err)
+			}
+			if cfg.TLSVerify != tc.expectVerify {
+				t.Errorf("expected TLSVerify=%v, got %v", tc.expectVerify, cfg.TLSVerify)
+			}
+			if cfg.TLSVerifySet != tc.expectVerified {
+				t.Errorf("expected TLSVerifySet=%v, got %v", tc.expectVerified, cfg.TLSVerifySet)
+			}
+		})
+	}
+}
+
+// TestDockerFlags_InvalidTLSVerify verifies that an invalid --docker-tls-verify
+// value produces an error rather than being silently ignored.
+func TestDockerFlags_InvalidTLSVerify(t *testing.T) {
+	df := DockerFlags{TLSVerify: "not-a-bool"}
+	_, err := df.BuildDockerConfig()
+	if err == nil {
+		t.Fatal("expected error for invalid TLSVerify value, got nil")
+	}
+}
