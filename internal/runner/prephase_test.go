@@ -641,10 +641,27 @@ func TestMergeState_GitHubParity_GitConflict(t *testing.T) {
 	gitCmd(t, tmpDir, "config", "user.name", "Test")
 	gitCmd(t, tmpDir, "config", "user.email", "test@test.com")
 
-	// Create conflicting files
+	// Create the initial commit (common merge-base).
 	os.WriteFile(filepath.Join(tmpDir, "conflict.txt"), []byte("version A\n"), 0644)
 	gitCmd(t, tmpDir, "add", "-A")
 	gitCmd(t, tmpDir, "commit", "-m", "initial")
+
+	// Create the base branch with a divergent change.
+	gitCmd(t, tmpDir, "checkout", "-b", "main")
+	os.WriteFile(filepath.Join(tmpDir, "base_file.txt"), []byte("base content\n"), 0644)
+	gitCmd(t, tmpDir, "add", "-A")
+	gitCmd(t, tmpDir, "commit", "-m", "base commit")
+
+	// Create the feature-branch (head) from the merge-base with a divergent change.
+	baseSHA := mustGitRevParse(t, tmpDir, "HEAD~1")
+	gitCmd(t, tmpDir, "checkout", baseSHA)
+	gitCmd(t, tmpDir, "checkout", "-b", "feature-branch")
+	os.WriteFile(filepath.Join(tmpDir, "head_file.txt"), []byte("head content\n"), 0644)
+	gitCmd(t, tmpDir, "add", "-A")
+	gitCmd(t, tmpDir, "commit", "-m", "head commit")
+
+	// Return to main so it is the active HEAD.
+	gitCmd(t, tmpDir, "checkout", "main")
 
 	inputs := ResolutionInputs{
 		WorkflowOn:    map[string]any{"pull_request": struct{}{}},

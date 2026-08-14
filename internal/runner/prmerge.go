@@ -139,33 +139,27 @@ func performMerge(ctx context.Context, workspaceSrc, baseRef, headRef, expectedS
 		return CheckoutState{}, errors.New("workspace is not a git repository and no SHA provided for merge state")
 	}
 
-	// Try to resolve refs from the source repository using git
-	baseSHA, err := gitRevParse(workspaceSrc, "refs/heads/"+baseRef)
+	// E2: Resolve base and head refs WITHOUT falling back to HEAD or any
+	// other substitute. A required PR merge-state input that cannot be
+	// resolved MUST fail explicitly — silently substituting workspace HEAD,
+	// a different commit, or a fallback merge-base produces incorrect merge
+	// identity and violates the Canonical PR merge-state identity.
+	baseSHA, err := resolveRequiredRef(workspaceSrc, baseRef)
 	if err != nil {
-		baseSHA, err = gitRevParse(workspaceSrc, baseRef)
-		if err != nil {
-			baseSHA, err = gitRevParse(workspaceSrc, "HEAD")
-			if err != nil {
-				return CheckoutState{}, fmt.Errorf("resolve base ref %s: %w", baseRef, err)
-			}
-		}
+		return CheckoutState{}, fmt.Errorf("resolve base ref %q: %w", baseRef, err)
 	}
 
-	headSHA, err := gitRevParse(workspaceSrc, "refs/heads/"+headRef)
+	headSHA, err := resolveRequiredRef(workspaceSrc, headRef)
 	if err != nil {
-		headSHA, err = gitRevParse(workspaceSrc, headRef)
-		if err != nil {
-			headSHA, err = gitRevParse(workspaceSrc, "HEAD")
-			if err != nil {
-				return CheckoutState{}, fmt.Errorf("resolve head ref %s: %w", headRef, err)
-			}
-		}
+		return CheckoutState{}, fmt.Errorf("resolve head ref %q: %w", headRef, err)
 	}
 
-	// Resolve merge-base
+	// Resolve the merge-base. git merge-base finding the best common
+	// ancestor is REQUIRED for a correct 3-way merge; falling back to
+	// baseSHA (or any substitute) is forbidden.
 	mergeBaseSHA, err := gitMergeBase(workspaceSrc, baseSHA, headSHA)
 	if err != nil {
-		mergeBaseSHA = baseSHA
+		return CheckoutState{}, fmt.Errorf("resolve merge-base for base %s and head %s: %w", baseSHA, headSHA, err)
 	}
 
 	// Perform the 3-way merge in a temporary repo
@@ -353,6 +347,31 @@ func gitRevParse(repoPath, ref string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(output)), nil
+}
+
+// resolveRequiredRef resolves a branch ref name to its SHA in the given
+// repository. It tries the standard Git ref resolution order:
+// "refs/heads/<ref>" and then the literal "<ref>" (which Git resolves as
+// refs/heads/<ref> or refs/tags/<ref>).
+//
+// E2 — No Silent Fallback: If neither resolution succeeds, the ref is
+// truly unavailable and an explicit error is returned. The previous
+// behavior silently fell back to "HEAD", which is forbidden because it
+// substitutes an unrelated commit for the required PR base/head ref,
+// destroying merge-state identity.
+func resolveRequiredRef(repoPath, ref string) (string, error) {
+	// Try refs/heads/<ref> first (unambiguous branch ref).
+	sha, err := gitRevParse(repoPath, "refs/heads/"+ref)
+	if err == nil && sha != "" {
+		return sha, nil
+	}
+	// Try the literal ref (git resolves refs/heads/<ref> or refs/tags/<ref>).
+	sha, err = gitRevParse(repoPath, ref)
+	if err == nil && sha != "" {
+		return sha, nil
+	}
+	// E2: Do NOT fall back to HEAD. Return an explicit error.
+	return "", fmt.Errorf("ref %q could not be resolved in repository %s", ref, repoPath)
 }
 
 func gitMergeBase(repoPath, sha1, sha2 string) (string, error) {
