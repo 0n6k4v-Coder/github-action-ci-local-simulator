@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,8 +9,15 @@ import (
 	"testing"
 )
 
-// TestIdentity_HostVsContainerSHA directly verifies whether the host-side
-// merge commit SHA and the container-side commit SHA are the same object.
+// TestIdentity_HostVsContainerSHA verifies the canonical identity model:
+// the container HEAD must equal the host-side merge commit SHA H, not a
+// separate synthetic commit C.
+//
+// Canonical chain:
+//   MaterializeMergeState() -> CheckoutState.SHA = H (real 2-parent merge)
+//   CopyWorkspace (IncludeGit=true) -> container .git/ (full repo)
+//   setupContainerGitRepo() -> validates (no new commit)
+//   HEAD == H == GITHUB_SHA
 func TestIdentity_HostVsContainerSHA(t *testing.T) {
 	if !isGitAvailable() {
 		t.Skip("git not available")
@@ -50,122 +56,121 @@ func TestIdentity_HostVsContainerSHA(t *testing.T) {
 	t.Logf("Tree: %s", hostTree)
 	parents := gitParentsForTest(checkout.MergeTreePath, hostSHA)
 	t.Logf("Parents (%d): %v", len(parents), parents)
-	showOut, _ := gitCmdOutput(checkout.MergeTreePath, "show", "--format=fuller", "--no-patch", hostSHA)
-	t.Logf("Full show:\n%s", showOut)
 
-	// Simulate container setup: create NEW git repo, copy merge tree files
+	// The MergeTreePath contains the full .git repository with the real
+	// merge commit. In the corrected architecture, the container receives
+	// this .git directory directly (no synthetic commit). We simulate the
+	// container by copying the entire MergeTreePath (including .git) into
+	// a new directory, then verifying identity.
 	containerDir := t.TempDir()
-	srcDir := checkout.MergeTreePath
-	entries, _ := os.ReadDir(srcDir)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		data, _ := os.ReadFile(filepath.Join(srcDir, entry.Name()))
-		os.WriteFile(filepath.Join(containerDir, entry.Name()), data, 0644)
+	if err := copyDir(checkout.MergeTreePath, containerDir); err != nil {
+		t.Fatalf("copy merge tree to container dir: %v", err)
 	}
 
-	pinnedEnv := []string{
-		"GIT_AUTHOR_DATE=" + deterministicGitDate,
-		"GIT_COMMITTER_DATE=" + deterministicGitDate,
-		"GIT_AUTHOR_NAME=gacils",
-		"GIT_AUTHOR_EMAIL=gacils@local",
-		"GIT_COMMITTER_NAME=gacils",
-		"GIT_COMMITTER_EMAIL=gacils@local",
-	}
-	pinnedEnv = append(pinnedEnv, os.Environ()...)
-
-	commitMsg := fmt.Sprintf("Merge pull request #%d from %s into %s",
-		res.PRNumber, res.HeadRef, res.BaseRef)
-
-	for _, args := range [][]string{
-		{"init", "--quiet"},
-		{"config", "user.name", "gacils"},
-		{"config", "user.email", "gacils@local"},
-		{"add", "-A"},
-		{"commit", "-m", commitMsg, "--quiet"},
-		{"checkout", "--detach", "--quiet"},
-	} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = containerDir
-		cmd.Env = pinnedEnv
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %s in container: %v\n%s", strings.Join(args, " "), err, string(out))
-		}
+	// Verify the container .git was copied.
+	if _, err := os.Stat(filepath.Join(containerDir, ".git")); os.IsNotExist(err) {
+		t.Fatal("FAIL: AC-1/MC-1: .git directory was NOT copied into container")
 	}
 
-	containerOut, _ := exec.Command("git", "-C", containerDir, "rev-parse", "HEAD").Output()
-	containerSHA := strings.TrimSpace(string(containerOut))
+	// In the corrected model, the container HEAD is the SAME commit as the
+	// host merge SHA — no git init + commit creates a new commit.
+	containerHEAD, err := gitCmdOutput(containerDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD in container: %v", err)
+	}
+	containerHEAD = strings.TrimSpace(containerHEAD)
 
-	t.Logf("\n=== Container Commit ===")
-	t.Logf("SHA: %s", containerSHA)
-	t.Logf("Tree: %s", mustRevParseTree(t, containerDir, containerSHA))
-	containerParents := gitParentsForTest(containerDir, containerSHA)
-	t.Logf("Parents (%d): %v", len(containerParents), containerParents)
-	showOut2, _ := gitCmdOutput(containerDir, "show", "--format=fuller", "--no-patch", containerSHA)
-	t.Logf("Full show:\n%s", showOut2)
+	t.Logf("\n=== Container HEAD ===")
+	t.Logf("SHA: %s", containerHEAD)
 
 	t.Logf("\n=== Identity Comparison ===")
-	t.Logf("hostSHA == containerSHA: %v", hostSHA == containerSHA)
-	hostTreeSHA, _ := gitCmdOutput(checkout.MergeTreePath, "rev-parse", hostSHA+"^{tree}")
-	hostTreeSHA = strings.TrimSpace(hostTreeSHA)
-	containerTreeSHA, _ := gitCmdOutput(containerDir, "rev-parse", containerSHA+"^{tree}")
-	containerTreeSHA = strings.TrimSpace(containerTreeSHA)
-	t.Logf("hostSHA tree == container tree: %v", hostTreeSHA == containerTreeSHA)
+	t.Logf("hostSHA == containerHEAD: %v", hostSHA == containerHEAD)
 
-	if hostSHA != containerSHA {
-		t.Logf("NOTE: hostSHA (%s) != containerSHA (%s) — "+
-			"by Phase D design, .git is created POST-COPY in the container, "+
-			"producing a separate git object. This is architecturally expected.", hostSHA, containerSHA)
+	// AC-1: Container HEAD must equal host merge SHA
+	if hostSHA != containerHEAD {
+		t.Errorf("FAIL: AC-1: container HEAD (%s) != host merge SHA (%s)",
+			containerHEAD, hostSHA)
 	}
 
-	// The Contract requires: "merged tree → real Git commit object → GITHUB_SHA → HEAD"
-	// and "these MUST remain internally consistent" and "The commit MUST represent
-	// the actual merge state."
-	//
-	// The Phase D architecture (D4: git merge-tree for host-independent merge computation,
-	// D5: real git commit so GITHUB_SHA equals actual object SHA) specifies that:
-	// 1. The merge tree is computed deterministically on the host
-	// 2. The .git is created POST-COPY in the container (DefaultExcludePatterns excludes .git)
-	// 3. A real git commit is created in the container with the merge tree
-	// 4. GITHUB_SHA = that container commit SHA = container HEAD
-	//
-	// The Contract does NOT require GITHUB_SHA == host merge SHA.
-	// It requires: (a) GITHUB_SHA is a real git commit object, (b) that
-	// commit's tree equals the merged tree, (c) GITHUB_SHA == HEAD.
-	//
-	// Verify the Contract requirements:
+	// AC-2: GITHUB_SHA (execCtx.SHA) must equal container HEAD
+	execCtx := BuildExecutionContext(res, checkout)
+	// Mirror the MC-4 sync done in jobrunner.go
+	if execCtx.IsGitHubParity() && checkout.SHA != "" {
+		execCtx.SHA = checkout.SHA
+	}
+	githubSHA := execCtx.SHA
+	t.Logf("GITHUB_SHA (execCtx.SHA): %s", githubSHA)
+	if githubSHA != containerHEAD {
+		t.Errorf("FAIL: AC-2: GITHUB_SHA (%s) != container HEAD (%s)",
+			githubSHA, containerHEAD)
+	}
 
-	// (a) Container commit is a real git object
-	out, err := gitCmdOutput(containerDir, "cat-file", "-e", containerSHA+"^{commit}")
+	// AC-3: Container HEAD must be the real merge commit (2 parents)
+	containerParents := gitParentsForTest(containerDir, containerHEAD)
+	t.Logf("Container parents (%d): %v", len(containerParents), containerParents)
+	if len(containerParents) != 2 {
+		t.Errorf("FAIL: AC-3: container HEAD has %d parents, expected 2",
+			len(containerParents))
+	}
+
+	// AC-4: tree(container HEAD) == tree(host merge SHA)
+	containerTree, err := gitCmdOutput(containerDir, "rev-parse", containerHEAD+"^{tree}")
 	if err != nil {
-		t.Errorf("FAIL: container SHA is not a valid git commit object: %v\n%s", err, strings.TrimSpace(out))
+		t.Fatalf("git rev-parse HEAD^{tree}: %v", err)
+	}
+	containerTree = strings.TrimSpace(containerTree)
+	t.Logf("Container tree: %s", containerTree)
+	if hostTree != containerTree {
+		t.Errorf("FAIL: AC-4: container tree (%s) != host merge tree (%s)",
+			containerTree, hostTree)
 	}
 
-	// (b) Container commit tree == host merge commit tree (represents merge state)
-	// (hostTreeSHA and containerTreeSHA were already computed above)
-	_ = hostTreeSHA
-	if hostTreeSHA != containerTreeSHA {
-		t.Errorf("FAIL: container commit tree (%s) != host merge commit tree (%s) — "+
-			"container commit does NOT represent the merge state", containerTreeSHA, hostTreeSHA)
+	// AC-5: Detached HEAD invariants
+	// git branch --show-current == ""
+	branchOut, err := gitCmdOutput(containerDir, "branch", "--show-current")
+	if err != nil {
+		t.Fatalf("git branch --show-current: %v", err)
+	}
+	if strings.TrimSpace(branchOut) != "" {
+		t.Errorf("FAIL: AC-5: git branch --show-current = %q, want empty (detached HEAD)",
+			strings.TrimSpace(branchOut))
 	}
 
-	// (c) GITHUB_SHA == HEAD (internal consistency)
-	containerHEAD, _ := exec.Command("git", "-C", containerDir, "rev-parse", "HEAD").Output()
-	containerHEAD = []byte(strings.TrimSpace(string(containerHEAD)))
-	if string(containerHEAD) != containerSHA {
-		t.Errorf("FAIL: container HEAD (%s) != GITHUB_SHA/containerSHA (%s) — "+
-			"internal consistency violated", string(containerHEAD), containerSHA)
+	// git rev-parse --abbrev-ref HEAD == "HEAD"
+	abbrevOut, err := gitCmdOutput(containerDir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse --abbrev-ref HEAD: %v", err)
+	}
+	if strings.TrimSpace(abbrevOut) != "HEAD" {
+		t.Errorf("FAIL: AC-5: git rev-parse --abbrev-ref HEAD = %q, want \"HEAD\"",
+			strings.TrimSpace(abbrevOut))
 	}
 
-	// (d) Host merge commit has 2 parents (correct merge topology)
-	if len(parents) != 2 {
-		t.Errorf("FAIL: host merge commit should have 2 parents, got %d", len(parents))
+	// git symbolic-ref -q HEAD must fail (detached)
+	symRefCmd := exec.Command("git", "-C", containerDir, "symbolic-ref", "-q", "HEAD")
+	if symRefCmd.Run() == nil {
+		t.Error("FAIL: AC-5: git symbolic-ref -q HEAD should fail (detached HEAD)")
 	}
 
-	t.Logf("PASS: Container commit represents merge state (tree=%s), GITHUB_SHA==HEAD, host merge has 2 parents", containerTreeSHA)
+	// git diff --quiet HEAD must succeed (clean working tree)
+	diffOut, diffErr := gitCmdOutput(containerDir, "diff", "--quiet", "HEAD")
+	if diffErr != nil {
+		t.Errorf("FAIL: I12: git diff --quiet HEAD failed (dirty working tree): %v\n%s",
+			diffErr, strings.TrimSpace(diffOut))
+	}
+
+	// AC-6: Host-only files must NOT appear in container
+	if _, err := os.Stat(filepath.Join(containerDir, "unrelated.txt")); !os.IsNotExist(err) {
+		t.Error("FAIL: AC-6: unrelated.txt present in container (host contamination)")
+	}
+
+	t.Logf("PASS: Canonical identity verified — hostSHA == containerHEAD == GITHUB_SHA")
 }
 
+// TestIdentity_ContainerRootCommit verifies that the container does NOT
+// create a synthetic root commit after workspace materialization.
+// Under the corrected model, there is no second commit C — the container
+// HEAD IS the host merge commit H.
 func TestIdentity_ContainerRootCommit(t *testing.T) {
 	if !isGitAvailable() {
 		t.Skip("git not available")
@@ -197,77 +202,43 @@ func TestIdentity_ContainerRootCommit(t *testing.T) {
 	defer os.RemoveAll(checkout.MergeTreePath)
 
 	hostSHA := checkout.SHA
-	hostParents := gitParentsForTest(checkout.MergeTreePath, hostSHA)
-	t.Logf("Host merge commit: SHA=%s, parentCount=%d, parents=%v",
-		hostSHA, len(hostParents), hostParents)
 
-	if len(hostParents) != 2 {
-		t.Errorf("FAIL: host merge commit should have 2 parents, got %d", len(hostParents))
-	}
-
-	// Simulate container setup
+	// Under the corrected model, the merge tree path contains .git with
+	// the real merge commit. We copy it into a "container" dir.
 	containerDir := t.TempDir()
-	srcDir := checkout.MergeTreePath
-	entries, _ := os.ReadDir(srcDir)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		data, _ := os.ReadFile(filepath.Join(srcDir, entry.Name()))
-		os.WriteFile(filepath.Join(containerDir, entry.Name()), data, 0644)
+	if err := copyDir(checkout.MergeTreePath, containerDir); err != nil {
+		t.Fatalf("copy merge tree: %v", err)
 	}
 
-	pinnedEnv := []string{
-		"GIT_AUTHOR_DATE=" + deterministicGitDate,
-		"GIT_COMMITTER_DATE=" + deterministicGitDate,
-		"GIT_AUTHOR_NAME=gacils",
-		"GIT_AUTHOR_EMAIL=gacils@local",
-		"GIT_COMMITTER_NAME=gacils",
-		"GIT_COMMITTER_EMAIL=gacils@local",
+	containerHEAD, err := gitCmdOutput(containerDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD in container: %v", err)
 	}
-	pinnedEnv = append(pinnedEnv, os.Environ()...)
+	containerHEAD = strings.TrimSpace(containerHEAD)
 
-	commitMsg := fmt.Sprintf("Merge pull request #%d from %s into %s",
-		res.PRNumber, res.HeadRef, res.BaseRef)
-
-	for _, args := range [][]string{
-		{"init", "--quiet"},
-		{"config", "user.name", "gacils"},
-		{"config", "user.email", "gacils@local"},
-		{"add", "-A"},
-		{"commit", "-m", commitMsg, "--quiet"},
-		{"checkout", "--detach"},
-	} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = containerDir
-		cmd.Env = pinnedEnv
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, string(out))
-		}
-	}
-
-	containerOut, _ := exec.Command("git", "-C", containerDir, "rev-parse", "HEAD").Output()
-	containerSHA := strings.TrimSpace(string(containerOut))
-	containerParents := gitParentsForTest(containerDir, containerSHA)
-	t.Logf("Container commit: SHA=%s, parentCount=%d, parents=%v",
-		containerSHA, len(containerParents), containerParents)
-
-	if len(containerParents) != 0 {
-		t.Errorf("FAIL: container commit should be a root commit (0 parents) by Phase D design, got %d parents",
+	// AC-3: Container HEAD must be the SAME merge commit, not a root commit.
+	// The old model created a synthetic root commit (0 parents); the
+	// corrected model preserves the 2-parent merge commit.
+	containerParents := gitParentsForTest(containerDir, containerHEAD)
+	if len(containerParents) != 2 {
+		t.Errorf("FAIL: AC-3/MC-5: container HEAD should have 2 parents (real merge), got %d",
 			len(containerParents))
 	}
 
-	if hostSHA == containerSHA {
-		t.Logf("NOTE: hostSHA == containerSHA (same object)")
-	} else {
-		t.Logf("NOTE: hostSHA != containerSHA — container is a root commit, host is a 2-parent merge")
+	// AC-10: No second identity C — there must be ONE canonical merge identity.
+	if hostSHA != containerHEAD {
+		t.Errorf("FAIL: AC-10: container HEAD (%s) != host merge SHA (%s) — "+
+			"there is a second synthetic identity C, violating single canonical identity",
+			containerHEAD, hostSHA)
 	}
-}
 
-func mustRevParseTree(t *testing.T, dir, sha string) string {
-	out, err := gitCmdOutput(dir, "rev-parse", sha+"^{tree}")
-	if err != nil {
-		t.Fatalf("git rev-parse %s^{tree}: %v", sha, err)
+	// Verify tree identity
+	hostTree, _ := gitCmdOutput(checkout.MergeTreePath, "rev-parse", hostSHA+"^{tree}")
+	containerTree, _ := gitCmdOutput(containerDir, "rev-parse", containerHEAD+"^{tree}")
+	if strings.TrimSpace(hostTree) != strings.TrimSpace(containerTree) {
+		t.Errorf("FAIL: AC-4: tree mismatch — host=%s, container=%s",
+			strings.TrimSpace(hostTree), strings.TrimSpace(containerTree))
 	}
-	return strings.TrimSpace(out)
+
+	t.Logf("PASS: No synthetic container commit — HEAD == host merge SHA == %s", hostSHA)
 }

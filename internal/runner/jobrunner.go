@@ -76,6 +76,13 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 	}
 
 	execCtx := BuildExecutionContext(res, checkout)
+	// MC-4: Sync GITHUB_SHA with the actual merge commit SHA from
+	// MaterializeMergeState. In GitHubParity mode, checkout.SHA is the
+	// real merge commit H; execCtx.SHA must equal it so that
+	// GITHUB_SHA = H, not the input SHA.
+	if execCtx.IsGitHubParity() && checkout.SHA != "" {
+		execCtx.SHA = checkout.SHA
+	}
 	if err := execCtx.Validate(); err != nil {
 		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("validate execution context: %w", err)}, nil
 	}
@@ -270,14 +277,23 @@ func (jr *JobRunner) RunJob(ctx context.Context, job workflow.Job, jobID string,
 	// merge tree (the result of the 3-way merge), NOT from the raw host
 	// workspace. This ensures the merge result is independent of arbitrary
 	// local workspace state.
+	//
+	// MC-1: In GitHubParity mode, the merge tree includes a .git directory
+	// containing the real merge commit (two-parent topology). We must
+	// preserve .git by setting IncludeGit=true so the canonical merge
+	// identity H is not lost. LocalSim mode keeps the default (IncludeGit=false)
+	// and .git is excluded as before.
 	workspaceSrc := workspacePath
+	includeGit := false
 	if execCtx.IsGitHubParity() && execCtx.Checkout.MergeTreePath != "" {
 		workspaceSrc = execCtx.Checkout.MergeTreePath
+		includeGit = true
 	}
 	if err := dockerx.CopyWorkspace(ctx, jr.cli, dockerx.CopyConfig{
 		SourcePath:  workspaceSrc,
 		TargetPath:  "/github/workspace",
 		ContainerID: containerID,
+		IncludeGit:  includeGit,
 	}); err != nil {
 		_ = dockerx.RemoveContainer(ctx, jr.cli, containerID)
 		return &JobResult{JobID: jobID, ExitCode: 1, Error: fmt.Errorf("copy workspace: %w", err)}, nil

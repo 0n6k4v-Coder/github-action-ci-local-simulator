@@ -36,6 +36,12 @@ type CopyConfig struct {
 	ContainerID     string
 	ExcludePatterns []string
 	FollowSymlinks  bool
+	// IncludeGit, when true, prevents the default ".git" exclude pattern
+	// from applying. This is used by GitHubParity mode, which must ship
+	// the merge repository (.git/ directory containing the real merge
+	// commit) into the container so that git observables are accurate.
+	// LocalSim mode leaves this false (default) — .git is excluded.
+	IncludeGit bool
 }
 
 // CopyWorkspace copies the workspace to a running container.
@@ -56,8 +62,24 @@ func CopyWorkspace(ctx context.Context, cli *client.Client, config CopyConfig) e
 		return fmt.Errorf("ensure workspace dir: %w", err)
 	}
 
-	// Build exclude patterns
-	excludePatterns := append(DefaultExcludePatterns, config.ExcludePatterns...)
+	// Build exclude patterns, always starting from the defaults.
+	excludePatterns := append([]string{}, DefaultExcludePatterns...)
+	excludePatterns = append(excludePatterns, config.ExcludePatterns...)
+
+	// In GitHubParity mode, the merge tree includes a fully-formed .git
+	// repository (the real merge commit with two-parent topology). Stripping
+	// ".git" would lose the canonical merge identity and force the container
+	// to synthesize a new commit. Remove ".git" from the exclude list when
+	// the caller requests it via IncludeGit.
+	if config.IncludeGit {
+		filtered := excludePatterns[:0]
+		for _, p := range excludePatterns {
+			if p != ".git" {
+				filtered = append(filtered, p)
+			}
+		}
+		excludePatterns = filtered
+	}
 
 	// Create tar stream from source directory
 	tarReader, err := TarDirectory(config.SourcePath, excludePatterns)

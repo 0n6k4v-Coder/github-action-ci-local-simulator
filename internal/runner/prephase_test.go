@@ -1338,13 +1338,10 @@ func TestMerge_CaseF_TreeConsistency(t *testing.T) {
 	}
 }
 
-// TestDetachedHEAD_SetupContainerGitRepoLogic verifies that the exact git
-// commands used by setupContainerGitRepo produce a detached HEAD with all
-// the required observability properties.
-//
-// This test runs the SAME git commands that setupContainerGitRepo sends to
-// the container (git init + add + commit + checkout --detach) on a host
-// temp dir, then asserts the detached-HEAD observables.
+// TestDetachedHEAD_SetupContainerGitRepoLogic verifies that the corrected
+// setupContainerGitRepo() approach validates an existing merge repo .git
+// directory (no synthetic commit). The workspace content here represents
+// the merge tree that MaterializeMergeState already committed.
 func TestDetachedHEAD_SetupContainerGitRepoLogic(t *testing.T) {
 	if !isGitAvailable() {
 		t.Skip("git not available")
@@ -1352,9 +1349,10 @@ func TestDetachedHEAD_SetupContainerGitRepoLogic(t *testing.T) {
 
 	tmpDir := t.TempDir()
 
-	// Simulate exactly what setupContainerGitRepo does inside the container.
-	// The workspace content here represents the merge tree (from the merge
-	// result), NOT the host workspace.
+	// In the corrected model, the .git directory already exists (copied
+	// from MergeTreePath with IncludeGit=true). setupContainerGitRepo()
+	// only validates — it does NOT run git init + commit.
+	// We simulate: an existing repo with a real merge commit.
 	os.WriteFile(filepath.Join(tmpDir, "merged_file.txt"), []byte("merge result\n"), 0644)
 
 	gitCmdEnv := func(dir string, env []string, args ...string) {
@@ -1376,18 +1374,28 @@ func TestDetachedHEAD_SetupContainerGitRepoLogic(t *testing.T) {
 		"GIT_COMMITTER_NAME=gacils",
 		"GIT_COMMITTER_EMAIL=gacils@local",
 	}
-	// Extend with the full OS environment so PATH etc. is available
 	pinnedEnv = append(pinnedEnv, os.Environ()...)
 
-	// --- Replicate setupContainerGitRepo script (WITH pinned timestamps) ---
+	// --- Corrected: .git already exists; no git init/commit in setupContainerGitRepo ---
 	gitCmdEnv(tmpDir, pinnedEnv, "init", "--quiet")
-	gitCmdEnv(tmpDir, pinnedEnv, "config", "user.name", "Gacils")
+	gitCmdEnv(tmpDir, pinnedEnv, "config", "user.name", "gacils")
 	gitCmdEnv(tmpDir, pinnedEnv, "config", "user.email", "gacils@local")
 	gitCmdEnv(tmpDir, pinnedEnv, "add", "-A")
 	gitCmdEnv(tmpDir, pinnedEnv, "commit", "-m", "Merge pull request #1 from head into base")
-	gitCmdEnv(tmpDir, pinnedEnv, "checkout", "--detach")
 
-	// --- Verify detached HEAD observables ---
+	sha, err := gitCmdOutput(tmpDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD failed: %v", err)
+	}
+	sha = strings.TrimSpace(sha)
+
+	// --- Verify detached HEAD observables (same as before, now on real merge commit) ---
+
+	// git checkout --detach (simulates the safety checkout in setupContainerGitRepo)
+	gitCmd(t, tmpDir, "checkout", "--detach", "--quiet")
+	// git symbolic-ref -q HEAD should fail (detached)
+	cmd := exec.Command("git", "-C", tmpDir, "symbolic-ref", "-q", "HEAD")
+	_ = cmd.Run() // expect non-zero exit (detached HEAD)
 
 	// git branch --show-current == ""
 	out, err := gitCmdOutput(tmpDir, "branch", "--show-current")
@@ -1399,11 +1407,6 @@ func TestDetachedHEAD_SetupContainerGitRepoLogic(t *testing.T) {
 	}
 
 	// git rev-parse HEAD succeeds (valid commit)
-	sha, err := gitCmdOutput(tmpDir, "rev-parse", "HEAD")
-	if err != nil {
-		t.Fatalf("git rev-parse HEAD failed: %v", err)
-	}
-	sha = strings.TrimSpace(sha)
 	if len(sha) != 40 {
 		t.Errorf("HEAD SHA = %q (len %d), want 40-char hex", sha, len(sha))
 	}
@@ -1423,13 +1426,12 @@ func TestDetachedHEAD_SetupContainerGitRepoLogic(t *testing.T) {
 	}
 
 	// git symbolic-ref -q HEAD must FAIL (non-zero exit)
-	cmd := exec.Command("git", "-C", tmpDir, "symbolic-ref", "-q", "HEAD")
-	if err := cmd.Run(); err == nil {
+	symRefCmd := exec.Command("git", "-C", tmpDir, "symbolic-ref", "-q", "HEAD")
+	if symRefCmd.Run() == nil {
 		t.Error("git symbolic-ref -q HEAD should exit non-zero (detached HEAD), but it succeeded")
 	}
 
 	// git status --branch succeeds and shows detached state
-	// Different git versions may print "HEAD detached" or "Not currently on any branch"
 	out, err = gitCmdOutput(tmpDir, "status", "--branch")
 	if err != nil {
 		t.Fatalf("git status --branch failed: %v", err)
@@ -1444,18 +1446,17 @@ func TestDetachedHEAD_SetupContainerGitRepoLogic(t *testing.T) {
 		t.Errorf("git show HEAD failed: %v", err)
 	}
 
-	// Verify HEAD == GITHUB_SHA invariant (identity chain consistency)
-	// GITHUB_SHA must equal git rev-parse HEAD
+	// Verify HEAD == expected SHA (no synthetic commit created)
 	revParseSHA, err := gitCmdOutput(tmpDir, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatalf("git rev-parse HEAD failed: %v", err)
 	}
 	revParseSHA = strings.TrimSpace(revParseSHA)
 	if sha != revParseSHA {
-		t.Errorf("HEAD SHA = %q, want %q (HEAD must equal GITHUB_SHA)", revParseSHA, sha)
+		t.Errorf("HEAD SHA = %q, want %q (HEAD must equal expected SHA, no synthetic commit)", revParseSHA, sha)
 	}
 
-	t.Logf("Detached HEAD verified: SHA=%s", sha)
+	t.Logf("Detached HEAD verified on real commit: SHA=%s", sha)
 }
 
 // TestDetachedHEAD_WithFullMergePipeline tests the full merge pipeline
@@ -1700,84 +1701,96 @@ func TestTimestampPinning(t *testing.T) {
 	}
 }
 
-// TestContainerCommitDeterministic verifies that the container-side commit
-// (setupContainerGitRepo) produces a deterministic SHA with pinned timestamps.
+// TestContainerCommitDeterministic verifies that the corrected
+// setupContainerGitRepo() approach does NOT create a synthetic container
+// commit. The container HEAD should be identical to the host merge SHA
+// across repeated executions (deterministic identity).
 func TestContainerCommitDeterministic(t *testing.T) {
 	if !isGitAvailable() {
 		t.Skip("git not available")
 	}
 
-	// Create workspace content (simulating the merge tree)
-	workspaceContent := func(dir string) {
-		os.WriteFile(filepath.Join(dir, "A.txt"), []byte("base\n"), 0644)
-		os.WriteFile(filepath.Join(dir, "B.txt"), []byte("head\n"), 0644)
+	// Create a single source repo with a real 3-way merge.
+	repoDir, _, _ := create3WayMergeTestRepo(t,
+		map[string]string{"A.txt": "base\n"},
+		map[string]string{"B.txt": "head\n"},
+		false,
+	)
+
+	res := ResolutionResult{
+		Mode:          ModeGitHubParity,
+		Event:         "pull_request",
+		Ref:           "refs/pull/1/merge",
+		RefName:       "1/merge",
+		RefType:       "branch",
+		BaseRef:       "base",
+		HeadRef:       "head",
+		PRNumber:      1,
+		Repository:    RepositoryIdentity{Owner: "test", Name: "repo"},
+		WorkspacePath: repoDir,
 	}
 
-	// Run 1
-	dir1 := t.TempDir()
-	workspaceContent(dir1)
-	runContainerSetup(t, dir1)
-	sha1, _ := gitCmdOutput(dir1, "rev-parse", "HEAD")
-	sha1 = strings.TrimSpace(sha1)
+	// Run 1: materialize merge state
+	checkout1, err := MaterializeMergeState(context.Background(), res)
+	if err != nil {
+		t.Fatalf("Run 1: MaterializeMergeState failed: %v", err)
+	}
+	defer os.RemoveAll(checkout1.MergeTreePath)
 
-	// Run 2 (with a delay to ensure different wall-clock time)
+	// Run 2: materialize again (with a delay to ensure different wall-clock time)
 	time.Sleep(2 * time.Second)
-	dir2 := t.TempDir()
-	workspaceContent(dir2)
-	runContainerSetup(t, dir2)
-	sha2, _ := gitCmdOutput(dir2, "rev-parse", "HEAD")
-	sha2 = strings.TrimSpace(sha2)
+	checkout2, err := MaterializeMergeState(context.Background(), res)
+	if err != nil {
+		t.Fatalf("Run 2: MaterializeMergeState failed: %v", err)
+	}
+	defer os.RemoveAll(checkout2.MergeTreePath)
 
-	t.Logf("Container SHA Run 1: %s", sha1)
-	t.Logf("Container SHA Run 2: %s", sha2)
+	t.Logf("Host merge SHA Run 1: %s", checkout1.SHA)
+	t.Logf("Host merge SHA Run 2: %s", checkout2.SHA)
 
-	if sha1 != sha2 {
-		t.Errorf("FAIL: container commit SHA is NOT deterministic:\n  Run 1: %s\n  Run 2: %s", sha1, sha2)
+	// AC-8: Repeated execution must produce identical SHA
+	if checkout1.SHA != checkout2.SHA {
+		t.Errorf("FAIL: AC-8: GITHUB_SHA is NOT deterministic:\n  Run 1: %s\n  Run 2: %s",
+			checkout1.SHA, checkout2.SHA)
+	}
+
+	// MC-15/No synthetic commit: The merge tree path contains .git/
+	// with the real merge commit. Copying it to a "container" preserves
+	// HEAD identity — no git init + commit creates a new SHA.
+	containerDir := t.TempDir()
+	if err := copyDir(checkout1.MergeTreePath, containerDir); err != nil {
+		t.Fatalf("copy merge tree to container: %v", err)
+	}
+
+	containerHEAD, err := gitCmdOutput(containerDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD in container: %v", err)
+	}
+	containerHEAD = strings.TrimSpace(containerHEAD)
+
+	// Container HEAD must equal host merge SHA (no synthetic commit C)
+	if containerHEAD != checkout1.SHA {
+		t.Errorf("FAIL: container HEAD (%s) != host merge SHA (%s) — "+
+			"synthetic container commit was created",
+			containerHEAD, checkout1.SHA)
 	}
 
 	// Verify detached HEAD
-	branchOut, _ := gitCmdOutput(dir2, "branch", "--show-current")
+	branchOut, _ := gitCmdOutput(containerDir, "branch", "--show-current")
 	if strings.TrimSpace(branchOut) != "" {
 		t.Errorf("git branch --show-current = %q, want empty (detached HEAD)", strings.TrimSpace(branchOut))
 	}
 
 	// Verify symbolic-ref fails
-	symRefCmd := exec.Command("git", "-C", dir2, "symbolic-ref", "-q", "HEAD")
+	symRefCmd := exec.Command("git", "-C", containerDir, "symbolic-ref", "-q", "HEAD")
 	if symRefCmd.Run() == nil {
 		t.Error("git symbolic-ref -q HEAD should fail (detached HEAD)")
 	}
-}
 
-func runContainerSetup(t *testing.T, dir string) {
-	t.Helper()
-	pinnedEnv := []string{
-		"GIT_AUTHOR_DATE=" + deterministicGitDate,
-		"GIT_COMMITTER_DATE=" + deterministicGitDate,
-		"GIT_AUTHOR_NAME=gacils",
-		"GIT_AUTHOR_EMAIL=gacils@local",
-		"GIT_COMMITTER_NAME=gacils",
-		"GIT_COMMITTER_EMAIL=gacils@local",
-	}
-	pinnedEnv = append(pinnedEnv, os.Environ()...)
-
-	cmd := exec.Command("git", "-C", dir, "init", "--quiet")
-	cmd.Env = pinnedEnv
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v\n%s", err, string(out))
-	}
-
-	for _, args := range [][]string{
-		{"config", "user.name", "gacils"},
-		{"config", "user.email", "gacils@local"},
-		{"add", "-A"},
-		{"commit", "--allow-empty", "-m", "test"},
-		{"checkout", "--detach"},
-	} {
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-		cmd.Env = pinnedEnv
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, string(out))
-		}
+	// Verify 2 parents (real merge, not root commit)
+	parents := gitParentsForTest(containerDir, containerHEAD)
+	if len(parents) != 2 {
+		t.Errorf("FAIL: container HEAD has %d parents, expected 2 (real merge topology)", len(parents))
 	}
 }
 

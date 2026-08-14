@@ -439,7 +439,24 @@ func gitCommitAll(dir, message string) (string, error) {
 // importCommit imports a commit from the source repository into the merge repo.
 // It extracts the tree at the given SHA via git archive, adds it to the merge
 // repo, and commits it. Returns the SHA of the commit in the merge repo.
+//
+// Before extraction, the working tree is cleaned of all previously tracked
+// files so that each imported commit's tree exactly matches the source
+// commit's tree (no leakage from prior imports). This ensures that when
+// reparented commits are used as merge parents, their trees faithfully
+// represent the base-side and PR-side commits (Invariant E1-03).
 func importCommit(mergeDir, srcRepo, sha, name string) (string, error) {
+	// Clean the working tree: remove all tracked files so the archive
+	// extraction populates only the files present at this commit's tree.
+	rmCmd := exec.Command("git", "-C", mergeDir, "rm", "-rf", "--quiet", "--", ".")
+	rmCmd.Env = pinnedGitEnv()
+	rmCmd.Run() // ignore error: may be no files yet (first import)
+
+	// Also remove untracked files/dirs left by previous extractions.
+	cleanCmd := exec.Command("git", "-C", mergeDir, "clean", "-fdq", "-x")
+	cleanCmd.Env = pinnedGitEnv()
+	cleanCmd.Run()
+
 	cmd := exec.Command("git", "-C", srcRepo, "archive", sha)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -558,71 +575,129 @@ func min(a, b int) int {
 	return b
 }
 
-// setupContainerGitRepo initializes a git repository inside the container,
-// commits the merge-state working tree with the correct SHA, and puts HEAD
-// in detached state pointing to that commit.
+// setupContainerGitRepo validates the merge repository that has already been
+// copied into the container workspace from MergeTreePath.
 //
-// The working tree in the container is populated from the merge tree
-// (CheckoutState.MergeTreePath), NOT from the host workspace. This ensures
-// host-workspace independence: the merge state derives from base + head +
-// merge-base, not from arbitrary local state.
+// MC-2/MC-3/MC-4: Unlike the previous implementation that ran
+// `git init && git add -A && git commit` (creating a synthetic container
+// commit C to replace the real merge commit H), this function does NOT
+// create any commit. The .git directory was already copied from
+// MergeTreePath (which contains the real merge commit with two-parent
+// topology) via CopyWorkspace with IncludeGit=true.
 //
-// This satisfies the Git observability requirements:
-//   - .git exists
-//   - HEAD points to a valid commit object
-//   - git rev-parse HEAD == GITHUB_SHA
-//   - git rev-parse HEAD^{commit} succeeds
-//   - git show HEAD succeeds
-//   - git status --branch succeeds
-//   - git branch --show-current returns empty (detached HEAD)
-//   - git rev-parse --abbrev-ref HEAD returns "HEAD"
-//   - git symbolic-ref -q HEAD fails (non-zero exit)
+// This function only validates the existing repository state:
+//   1. Verifies the .git directory exists
+//   2. Verifies HEAD^{commit} resolves (real commit object)
+//   3. Verifies HEAD == CheckoutState.SHA (the host merge SHA)
+//   4. Verifies HEAD has exactly two parents (real merge topology)
+//   5. Verifies the working tree is clean (git diff --quiet HEAD)
+//   6. Ensures detached HEAD state
+//
+// The canonical merge identity H flows through unchanged:
+//   MaterializeMergeState() -> CheckoutState.SHA = H
+//   CopyWorkspace (IncludeGit=true) -> container .git/
+//   setupContainerGitRepo() -> verifies HEAD == H (no overwrite)
+//   GITHUB_SHA = H
+//
+// No synthetic commit C is ever created after workspace materialization.
 func setupContainerGitRepo(ctx context.Context, cli *client.Client, containerID string, execCtx *ExecutionContext) error {
 	workspacePath := "/github/workspace"
 
-	// If we have a merge tree path (GitHubParity mode), the container
-	// workspace should already have been populated from it by the caller
-	// (via dockerx.CopyWorkspace with MergeTreePath as source).
-	// Here we just initialize git and commit whatever is in the workspace.
+	// Build the expected merge SHA. In GitHubParity mode this was set by
+	// MaterializeMergeState and must NOT be overwritten.
+	expectedSHA := execCtx.Checkout.SHA
 
-	setupScript := fmt.Sprintf(`set -e
-
+	// Step 1-2: Verify .git exists and HEAD^{commit} resolves.
+	// Run a minimal validation script via ExecScript.
+	verifyScript := fmt.Sprintf(`set -e
 cd %s
-export GIT_AUTHOR_DATE=%s
-export GIT_COMMITTER_DATE=%s
-export GIT_AUTHOR_NAME=gacils
-export GIT_AUTHOR_EMAIL=gacils@local
-export GIT_COMMITTER_NAME=gacils
-export GIT_COMMITTER_EMAIL=gacils@local
-git init --quiet
-git config user.name "Gacils"
-git config user.email "gacils@local"
-git add -A
-COMMIT_MSG="Merge pull request #%d from %s into %s"
-git commit -m "$COMMIT_MSG" --quiet 2>/dev/null || \
-  git commit -m "$COMMIT_MSG" --allow-empty --quiet 2>/dev/null || \
-  true
-# Detach HEAD so that we are NOT on any branch
-git checkout --detach --quiet
-`, workspacePath,
-		deterministicGitDate,
-		deterministicGitDate,
-		execCtx.PRMetadata.Number,
-		execCtx.PRMetadata.HeadRef,
-		execCtx.PRMetadata.BaseRef,
-	)
+test -d .git
+git rev-parse HEAD^{commit} >/dev/null 2>&1
+`, workspacePath)
 
-	if err := dockerx.ExecScript(ctx, cli, containerID, workspacePath, setupScript); err != nil {
-		return fmt.Errorf("execute git setup: %w", err)
+	if err := dockerx.ExecScript(ctx, cli, containerID, workspacePath, verifyScript); err != nil {
+		return fmt.Errorf("validate container git repo: %w", err)
 	}
 
-	// Verify detached HEAD state and resolve the SHA
+	// Step 3: Verify HEAD == expectedSHA (MC-4: do NOT overwrite, only verify).
 	actualSHA, err := dockerx.ExecCommand(ctx, cli, containerID, workspacePath,
 		[]string{"git", "rev-parse", "HEAD"}, nil)
 	if err != nil {
 		return fmt.Errorf("resolve HEAD SHA: %w", err)
 	}
-	execCtx.UpdateSHA(strings.TrimSpace(actualSHA.Stdout))
+	containerHEAD := strings.TrimSpace(actualSHA.Stdout)
+
+	if expectedSHA != "" && containerHEAD != expectedSHA {
+		return fmt.Errorf("container HEAD (%s) != host merge SHA (%s)",
+			containerHEAD, expectedSHA)
+	}
+
+	// Step 6: Ensure detached HEAD state. The merge repo from
+	// MaterializeMergeState already has detached HEAD, but we enforce it
+	// explicitly as a safety guarantee.
+	attachScript := fmt.Sprintf(`cd %s
+git checkout --detach --quiet HEAD 2>/dev/null || true
+`, workspacePath)
+	if err := dockerx.ExecScript(ctx, cli, containerID, workspacePath, attachScript); err != nil {
+		return fmt.Errorf("detach HEAD: %w", err)
+	}
+
+	// Verify detached HEAD invariants (AC-5).
+	// git symbolic-ref -q HEAD must fail (detached HEAD has no symbolic ref).
+	symRefResult, _ := dockerx.ExecCommand(ctx, cli, containerID, workspacePath,
+		[]string{"git", "symbolic-ref", "-q", "HEAD"}, nil)
+	// In detached HEAD, symbolic-ref exits non-zero. ExecCommand may return
+	// an error — that is the expected path. If it succeeds (no error), that
+	// is a violation.
+	if symRefResult != nil && symRefResult.ExitCode == 0 {
+		return fmt.Errorf("symbolic-ref HEAD succeeded; expected detached HEAD (non-zero exit)")
+	}
+
+	// git branch --show-current must return empty string (detached).
+	branchResult, err := dockerx.ExecCommand(ctx, cli, containerID, workspacePath,
+		[]string{"git", "branch", "--show-current"}, nil)
+	if err == nil {
+		branchName := strings.TrimSpace(branchResult.Stdout)
+		if branchName != "" {
+			return fmt.Errorf("expected detached HEAD (empty branch name), got %q", branchName)
+		}
+	}
+
+	// git rev-parse --abbrev-ref HEAD must return "HEAD".
+	abbrevResult, err := dockerx.ExecCommand(ctx, cli, containerID, workspacePath,
+		[]string{"git", "rev-parse", "--abbrev-ref", "HEAD"}, nil)
+	if err == nil {
+		abbrevRef := strings.TrimSpace(abbrevResult.Stdout)
+		if abbrevRef != "HEAD" {
+			return fmt.Errorf("expected abbrev-ref HEAD == \"HEAD\", got %q", abbrevRef)
+		}
+	}
+
+	// Step 4: Verify HEAD has exactly two parents (AC-3 / MC-5).
+	// git rev-list --parents -n 1 HEAD outputs: "<sha> <parent1> <parent2>"
+	// — 3 space-separated SHA fields for a 2-parent merge commit.
+	parentResult, err := dockerx.ExecCommand(ctx, cli, containerID, workspacePath,
+		[]string{"git", "rev-list", "--parents", "-n", "1", "HEAD"}, nil)
+	if err != nil {
+		return fmt.Errorf("check merge topology: %w", err)
+	}
+	fields := strings.Fields(strings.TrimSpace(parentResult.Stdout))
+	if len(fields) != 3 {
+		return fmt.Errorf("HEAD must have exactly 2 parents (3 SHA fields), got %d: %s",
+			len(fields), parentResult.Stdout)
+	}
+
+	// Step 5: Verify working tree is clean (matches HEAD^{tree}) — AC-4 / I12.
+	diffResult, err := dockerx.ExecCommand(ctx, cli, containerID, workspacePath,
+		[]string{"git", "diff", "--quiet", "HEAD"}, nil)
+	if err != nil {
+		// git diff --quiet returns non-zero exit when there are differences.
+		// If ExecCommand returns an error, check exit code.
+		if diffResult != nil && diffResult.ExitCode != 0 {
+			return fmt.Errorf("working tree is dirty (uncommitted changes vs HEAD^{tree})")
+		}
+		return fmt.Errorf("git diff --quiet HEAD: %w", err)
+	}
 
 	return nil
 }
